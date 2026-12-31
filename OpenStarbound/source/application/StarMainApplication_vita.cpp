@@ -95,8 +95,11 @@ public:
       Logger::info("Application: No platform services available");
 
     Logger::info("Application: Initializing vitaGL");
-    if (!vglInitExtended(0, VitaScreenSize[0], VitaScreenSize[1], VitaRamThreshold, SCE_GXM_MULTISAMPLE_NONE))
-      throw ApplicationException("Application: Could not initialize vitaGL");
+    // vglInit* does not report success: it returns GL_TRUE only when the
+    // requested resolution was larger than the display allows and had to be
+    // lowered, and GL_FALSE otherwise (including after a normal init).
+    if (vglInitExtended(0, VitaScreenSize[0], VitaScreenSize[1], VitaRamThreshold, SCE_GXM_MULTISAMPLE_NONE))
+      Logger::warn("Application: vitaGL fell back to a lower framebuffer resolution");
 
     m_eglDisplay = eglGetDisplay(EGL_DEFAULT_DISPLAY);
 
