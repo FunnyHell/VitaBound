@@ -438,25 +438,37 @@ Assets::Assets(Settings settings, StringList assetSources) {
 
   Sha256Hasher digest;
 
-  for (auto const& assetPath : m_files.keys().transformed([](String const& s) {
-        return s.toLower();
-      }).sorted()) {
-    bool digestFile = true;
-    for (auto const& pattern : m_settings.digestIgnore) {
-      if (assetPath.regexMatch(pattern, false, false)) {
-        digestFile = false;
-        break;
-      }
+  bool digestIgnoreAll = false;
+  for (auto const& pattern : m_settings.digestIgnore) {
+    if (pattern == ".*") {
+      digestIgnoreAll = true;
+      break;
     }
+  }
 
-    auto const& entry = *m_files.find(assetPath);
-    auto const& descriptor = entry.second;
+  if (digestIgnoreAll) {
+    Logger::info("Assets digest scan skipped (digestIgnore contains '.*')");
+  } else {
+    for (auto const& assetPath : m_files.keys().transformed([](String const& s) {
+          return s.toLower();
+        }).sorted()) {
+      bool digestFile = true;
+      for (auto const& pattern : m_settings.digestIgnore) {
+        if (assetPath.regexMatch(pattern, false, false)) {
+          digestFile = false;
+          break;
+        }
+      }
 
-    if (digestFile) {
-      digest.push(assetPath);
-      digest.push(DataStreamBuffer::serialize(descriptor.source->open(assetSourceFileName(entry))->size()));
-      for (auto const& pair : descriptor.patchSources)
-        digest.push(DataStreamBuffer::serialize(pair.second->open(AssetPath::removeSubPath(pair.first))->size()));
+      auto const& entry = *m_files.find(assetPath);
+      auto const& descriptor = entry.second;
+
+      if (digestFile) {
+        digest.push(assetPath);
+        digest.push(DataStreamBuffer::serialize(descriptor.source->open(assetSourceFileName(entry))->size()));
+        for (auto const& pair : descriptor.patchSources)
+          digest.push(DataStreamBuffer::serialize(pair.second->open(AssetPath::removeSubPath(pair.first))->size()));
+      }
     }
   }
 

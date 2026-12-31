@@ -276,12 +276,20 @@ void ClientApplication::applicationInit(ApplicationControllerPtr appController) 
   appController->setApplicationTitle(assets->json("/client.config:windowTitle").toString());
   appController->setMaxFrameSkip(assets->json("/client.config:maxFrameSkip").toUInt());
   appController->setUpdateTrackWindow(assets->json("/client.config:updateTrackWindow").toFloat());
-  
+
+  Logger::info("Application: loaded interface/client config");
+
+#ifndef STAR_SYSTEM_VITA
   if (auto jVoice = configuration->get("voice"))
     m_voice->loadJson(jVoice.toObject(), true);
 
   m_voice->init();
   m_voice->setLocalSpeaker(0);
+#else
+  Logger::info("Application: skipping voice initialization on Vita");
+#endif
+
+  Logger::info("Application: applicationInit complete");
 }
 
 void ClientApplication::renderInit(RendererPtr renderer) {
@@ -557,6 +565,7 @@ void ClientApplication::renderReload() {
   renderer->loadConfig(assets->json("/rendering/opengl.config"));
   
   loadEffectConfig("world");
+  Logger::info("Application: world effect loaded");
   
   // define post process groups and set them to be enabled/disabled based on config
   
