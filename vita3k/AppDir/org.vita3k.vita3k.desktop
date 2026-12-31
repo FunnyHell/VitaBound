@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Vita3K
+Comment=Experimental Playstation Vita emulator
+Exec=Vita3K
+Icon=org.vita3k.vita3k
+Categories=Game;Emulator
+StartupWMClass=Vita3K
+
+X-AppImage-Name=Vita3K
+X-AppImage-Version=UNKNOWN
+X-AppImage-Arch=x86_64

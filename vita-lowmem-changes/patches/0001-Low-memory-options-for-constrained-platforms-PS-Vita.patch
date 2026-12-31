@@ -1,0 +1,810 @@
+From 1f75c6f19210fd4fbf8e86c22f6913dddb55a0fa Mon Sep 17 00:00:00 2001
+From: sergey <sofunnyhell@gmail.com>
+Date: Wed, 30 Dec 2026 22:05:41 +0300
+Subject: [PATCH 1/3] Low memory options for constrained platforms (PS Vita)
+
+- Texture atlases: optional dropping of per-texture CPU copies
+  (textureAtlasKeepImages) and an atlas size cap (textureAtlasMaxSize).
+- AssetTextureGroup no longer pins decoded images in the asset cache.
+- Object items reference their .object asset instead of copying the
+  whole config; startup no longer builds ObjectConfig for every object.
+- assetsSettings.lowMemoryScan: startup database scans read JSON without
+  populating the asset cache.
+- STAR_STREAM_AUDIO CMake option for the existing streaming audio path.
+- Debug log of asset cache contents (Assets::cacheStats).
+- doc/vita-lowmem.md: analysis and next steps.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ doc/vita-lowmem.md                         | 195 +++++++++++++++++++++
+ source/CMakeLists.txt                      |   5 +
+ source/application/StarRenderer.hpp        |   3 +
+ source/application/StarRenderer_opengl.cpp |   8 +
+ source/application/StarRenderer_opengl.hpp |   3 +
+ source/application/StarTextureAtlas.hpp    |  34 +++-
+ source/base/StarAssets.cpp                 |  73 ++++++++
+ source/base/StarAssets.hpp                 |  18 ++
+ source/client/StarClientApplication.cpp    |  13 ++
+ source/game/StarItemDatabase.cpp           |  42 +++--
+ source/game/StarObjectDatabase.cpp         |   8 +-
+ source/game/StarObjectDatabase.hpp         |   2 +
+ source/game/StarRoot.cpp                   |   2 +
+ source/game/StarRootLoader.cpp             |   4 +
+ source/rendering/StarAssetTextureGroup.cpp |  22 ++-
+ source/rendering/StarAssetTextureGroup.hpp |   5 +-
+ 16 files changed, 405 insertions(+), 32 deletions(-)
+ create mode 100644 doc/vita-lowmem.md
+
+diff --git a/doc/vita-lowmem.md b/doc/vita-lowmem.md
+new file mode 100644
+index 0000000..0a72525
+--- /dev/null
++++ b/doc/vita-lowmem.md
+@@ -0,0 +1,195 @@
++# Снижение потребления памяти (PS Vita, бюджет 256–360 МБ)
++
++Ветка `vita-lowmem`. Всё ниже — по статическому разбору кода OpenStarbound
++(коммит `a15925f`). Без ассетов игры замерить ничего не получилось, поэтому
++оценки помечены «~», а лог `Assets cache:` (см. ниже) нужен, чтобы проверить
++их на железе.
++
++Размеры структур посчитаны для 32-бит (`-m32`, близко к ARMv7 на Vita).
++
++---
++
++## 0. Как мерить
++
++1. Поставить `"logLevel" : "debug"` в `sbinit.config`. Каждые 5 с в логе будет строка:
++   ```
++   Assets cache: json N | image N (X MB decoded, Y MB reference) | audio N (K uncompressed, Z MB) | font | bytes | queued
++   ```
++2. На ПК: `heaptrack ./starbound` (или `valgrind --tool=massif`) с теми же
++   настройками — так видно, кто держит память, в разбивке по стекам вызовов.
++3. На Vita: читать `sceKernelGetFreeMemorySize()` / свободное место в куче newlib
++   с той же периодичностью и выводить рядом.
++
++---
++
++## 1. Сделано в этой ветке
++
++### 1.1 Текстуры хранились трижды (самое крупное)
++
++Каждая текстура на экране лежала в памяти **три раза**:
++
++| Где | Что |
++|---|---|
++| `Assets` cache (`ImageData`) | исходный RGBA |
++| `AssetTextureGroup::m_textureDeduplicationMap` | держал `ImageConstPtr`, из-за чего п.1 никогда не выгружался (`shouldPersist()` = `!image.unique()`) |
++| `TextureAtlasSet::TextureEntry::textureImage` | **ещё одна** копия RGBA (+рамка 1px) для «сжатия» атласов |
++| GL-атлас | сама текстура (на Vita — CDRAM или основная RAM, смотря как настроен vitaGL) |
++
++Изменения:
++* `AssetTextureGroup` теперь хранит `weak_ptr` → CPU-картинка уходит из кэша после TTL.
++* `TextureAtlasSet::setKeepImages(false)` → копия не хранится; `compressionPass`
++  тогда только освобождает пустые атласы.
++* Новые настройки клиента (`starbound.config`):
++  * `"textureAtlasKeepImages" : false`
++  * `"textureAtlasMaxSize" : "small" | "medium" | "large"`
++
++**Размер атласа важен сам по себе.** Large = 4096² RGBA = **64 МБ на страницу**.
++Large-атласы создают 3 группы (тайлы, мир, окружение), значит **≥192 МБ** при
++первом же спрайте, даже если атлас почти пустой. Medium = 16 МБ, Small = 4 МБ.
++Страницы создаются по мере нужды. Для Vita — `small` или `medium`.
++
++Ожидаемо: −2× от рабочего набора текстур в основной RAM, плюс −150…180 МБ
++на атласах.
++
++### 1.2 Пик на старте и JSON объектов, которые не выгружались
++
++* `ItemDatabase::addObjectDropItem` копировал **весь** конфиг каждого `.object`
++  в `customConfig` (их тысячи). JSON — это дерево из `shared_ptr`, так что
++  все конфиги объектов жили вечно. Теперь сохраняется путь к ассету и 2–4 ключа,
++  а `itemConfig()` мержит их при создании предмета (и убирает `scripts`, как
++  раньше).
++* `addObjectItems` больше не строит полный `ObjectConfig` (ориентации,
++  сканирование картинок…) для **каждого** объекта при запуске — читается только
++  сырой JSON.
++* `assetsSettings.lowMemoryScan` (новая опция): Item/Object базы при старте
++  читают файлы через `Assets::scanJson()`, который не кладёт их в кэш, и не
++  делают предзагрузку через `queueJsons`. Без неё **все** `.item/.object/...`
++  парсятся одновременно и лежат в кэше `assetTimeToLive` секунд — это пик,
++  который может уронить игру ещё до главного меню. Цена — запуск медленнее.
++
++### 1.3 Звук
++* Новая опция CMake `-DSTAR_STREAM_AUDIO=ON`. Код для неё в `StarAudio.cpp` уже
++  был, но в CMake её никто не включал. Без неё каждая играющая `.ogg` (музыка,
++  эмбиент) **целиком** читается в RAM: 3–8 МБ на трек, при кроссфейде их 2–3
++  одновременно. С ней OGG декодируется прямо из `.pak`. **Надо проверить на
++  Vita** (seek/clone на `AssetReader`).
++
++### 1.4 Диагностика
++* `Assets::cacheStats()` + debug-лог из maintenance-потока `Root`.
++
++---
++
++## 2. Рекомендуемые конфиги
++
++`sbinit.config`:
++```json
++{
++  "assetsSettings" : {
++    "assetTimeToLive" : 8,
++    "referenceImageTimeToLive" : 30,
++    "referenceImagePixelBudget" : 1048576,
++    "audioDecompressLimit" : 1.0,
++    "workerPoolSize" : 1,
++    "lowMemoryScan" : true
++  },
++  "logLevel" : "debug"
++}
++```
++* `referenceImagePixelBudget` по умолчанию 16M пикселей = **64 МБ** под
++  маски/blend-картинки директив. 1M пикселей = 4 МБ.
++* `audioDecompressLimit` 4 с: каждый звук короче 4 с распаковывается в PCM:
++  44.1 кГц × 2 кан × 2 байта = **172 КБ/с**, то есть до 700 КБ на звук.
++  При 1.0 с это ≤172 КБ. 0 = никогда не распаковывать, но тогда растёт
++  нагрузка на CPU (Vorbis на каждый голос). Подбирать.
++
++`starbound.config` (клиент):
++```json
++{
++  "textureAtlasMaxSize" : "small",
++  "textureAtlasKeepImages" : false,
++  "limitTextureAtlasSize" : true
++}
++```
++
++CMake: `-DSTAR_STREAM_AUDIO=ON`, без jemalloc/mimalloc/rpmalloc.
++
++---
++
++## 3. Что ещё делать, по убыванию выгоды
++
++### 3.1 Тайлы мира: кэш коллизий внутри каждого тайла
++`sizeof` на 32-бит: `ServerTile` = **280 Б**, `ClientTile` = **260 Б**.
++Из них `WorldTile::collisionCache`
++(`StaticList<CollisionBlock, 4>`) = **164 Б**, а каждый `CollisionBlock`
++ещё держит `PolyF` = `List<Vec2F>` → **отдельная аллокация в куче** на каждый
++твёрдый тайл. Материалы, оттенки, биомы и т.п. — около 20 Б.
++
++Сектор 32×32 = ~280 КБ на сервере + ~260 КБ на клиенте (в одиночной игре мир
++существует **дважды**: локальный `UniverseServer` + `WorldClient`).
++
++Что сделать: вынести `collisionCache` из тайла в отдельный кэш по секторам,
++который считается лениво (`HashMap<Sector, Array<...>>` с TTL) или на лету для
++запрошенного прямоугольника. Тогда тайл 260–280 Б → ~90–110 Б (**в 2.5–3 раза
++меньше**). `TileDamageStatus` (28 Б ×2) тоже можно вынести в разреженную
++карту — повреждённых тайлов единицы.
++
++Плюс конфиги (патчем в мод-папке, без пересборки):
++* `/worldstorage.config` → `sectorTimeToLive` (сколько живут неактивные секторы).
++* `/client.config` → `windowMonitoringBorder` (запас вокруг экрана).
++* `/universe_server.config`, `/worldserver.config` → лимиты спавна и монстров.
++
++### 3.2 Базы данных, которые держат все конфиги вечно
++Сделано только для Item/Object. По тому же принципу (`m_paths` + `HashTtlCache`,
++как в `ObjectDatabase`) надо переделать базы, которые в конструкторе парсят и
++**хранят** каждый файл:
++`MonsterDatabase` (типы + части), `NpcDatabase`, `ProjectileDatabase`,
++`BehaviorDatabase`, `StatusEffectDatabase`, `TreasureDatabase`, `PlantDatabase`,
++`BiomeDatabase`, `CodexDatabase`, `TechDatabase`, `QuestTemplateDatabase`,
++`StoredFunctions`. Везде, где есть `scanExtension` + `queueJsons`, заодно
++перейти на `queueScanJsons`/`scanJson`.
++
++### 3.3 Индекс ассетов
++`Assets::m_files` + `m_filesByExtension` + `PackedAssetSource::m_index`:
++для каждого файла в `.pak` хранятся 3–4 `String` (24 Б + куча, если длиннее 15
++символов) и узлы хэш-таблиц. На десятках тысяч файлов это порядка **20–30 МБ**.
++Варианты: строковый пул + отсортированный `vector` с хэшами путей; не хранить
++`sourceName` отдельно, если он совпадает с ключом; через `pathIgnore` выкинуть
++ненужное (`/cinematics`, лишнюю музыку, UI для фич, которых нет на Vita).
++
++### 3.4 Картинки: копии кадров и директив
++* `loadImage` для `sheet.png:frame` делает `subImage` → **копию** кадра, а
++  родительский лист держится в кэше, пока анимация его трогает. Можно отдавать
++  view или грузить листы целиком в атлас и брать UV по frames.
++* Каждая уникальная строка директив (смена палитры брони/расы/NPC) даёт новую
++  полную картинку. Помогает низкий `assetTimeToLive`; радикальное решение —
++  палитровые замены в шейдере, а не на CPU.
++* GPU: `GL_RGBA4`/`RGB5_A1` для атласов (−50%, но с бандингом); на GXM есть
++  палитровые текстуры P8 — для пиксель-арта это естественно, но атлас тогда
++  нужен по палитрам.
++
++### 3.5 Lua
++На клиенте один `LuaRoot`, плюс по одному на каждый `WorldServer` и ещё один
++в `ItemDatabase`. Каждый `createContext()` делает shallow copy глобального
++окружения, а скрипты сущности (NPC/монстры с behavior-деревьями) тянут свои
++модули в каждый контекст. Что делать:
++* логировать `LuaRoot::luaMemoryUsage()` вместе со статистикой ассетов;
++* `luaGcPause` / `luaGcStepMultiplier` (в opensb = 1.2/1.2) — меньше pause →
++  меньше пик памяти, больше CPU;
++* свой аллокатор для `lua_newstate` с пулами под мелкие блоки (малые
++  аллокации в newlib дорогие по оверхеду).
++
++### 3.6 Бинарник и аллокатор
++* `-Os` или `-O2`, `-ffunction-sections -fdata-sections -Wl,--gc-sections`, LTO.
++* Выкинуть imgui, cpr/HTTP, voice chat (opus), steam/discord, `mod_uploader`,
++  `json_tool`, тесты.
++* Один большой heap newlib (`_newlib_heap_size_user`) и аккуратно с
++  фрагментацией: JSON — это миллионы мелких аллокаций.
++* Потоки: каждый поток на Vita — отдельный стек в RAM; `workerPoolSize` 1,
++  `networkWorkerThreads` 0 (уже так в opensb), проверить размеры стеков.
++
++### 3.7 Архитектура одиночной игры
++В одиночке крутится полноценный локальный `UniverseServer`. Каждая сущность
++существует дважды: master на сервере и slave на клиенте, у каждой свои
++Lua-контексты и аниматоры. Тайлы тоже дважды. Если бюджета всё равно не хватит,
++следующий шаг — общий тайловый массив сервера и клиента для local-соединения.
++Это большая переделка, начинать надо с 3.1 и 3.2.
+diff --git a/source/CMakeLists.txt b/source/CMakeLists.txt
+index ba3a88a..836c7f1 100644
+--- a/source/CMakeLists.txt
++++ b/source/CMakeLists.txt
+@@ -142,6 +142,7 @@ option(STAR_LUA_APICHECK "Use lua api checks" OFF)
+ option(STAR_USE_JEMALLOC "Use jemalloc allocators" OFF)
+ option(STAR_USE_MIMALLOC "Use mimalloc allocators" OFF)
+ option(STAR_USE_RPMALLOC "Use rpmalloc allocators" OFF)
++option(STAR_STREAM_AUDIO "Stream compressed audio from asset sources instead of reading whole files into memory" OFF)
+ 
+ # Report all the discovered system / environment settings and all options.
+ 
+@@ -254,6 +255,10 @@ if(STAR_ENABLE_DISCORD_INTEGRATION)
+   add_definitions(-DSTAR_ENABLE_DISCORD_INTEGRATION)
+ endif()
+ 
++if(STAR_STREAM_AUDIO)
++  add_definitions(-DSTAR_STREAM_AUDIO)
++endif()
++
+ if(STAR_USE_JEMALLOC)
+   add_definitions(-DSTAR_USE_JEMALLOC)
+ elseif(STAR_USE_MIMALLOC)
+diff --git a/source/application/StarRenderer.hpp b/source/application/StarRenderer.hpp
+index ab78d78..89d4c6c 100644
+--- a/source/application/StarRenderer.hpp
++++ b/source/application/StarRenderer.hpp
+@@ -155,6 +155,9 @@ public:
+       TextureAddressing addressing = TextureAddressing::Clamp,
+       TextureFiltering filtering = TextureFiltering::Nearest) = 0;
+   virtual void setSizeLimitEnabled(bool enabled) = 0;
++  // Low memory tuning: caps the atlas size used by texture groups and controls
++  // whether texture groups keep a CPU copy of every atlas texture.
++  virtual void setTextureAtlasLimits(TextureGroupSize maxSize, bool keepImages) { _unused(maxSize); _unused(keepImages); }
+   virtual void setMultiTexturingEnabled(bool enabled) = 0;
+   virtual void setMultiSampling(unsigned multiSampling) = 0;
+   virtual void setMainHDR(bool enabled) = 0;
+diff --git a/source/application/StarRenderer_opengl.cpp b/source/application/StarRenderer_opengl.cpp
+index 76e4c7d..d3cfc07 100644
+--- a/source/application/StarRenderer_opengl.cpp
++++ b/source/application/StarRenderer_opengl.cpp
+@@ -728,6 +728,11 @@ void OpenGlRenderer::setSizeLimitEnabled(bool enabled) {
+   m_limitTextureGroupSize = enabled;
+ }
+ 
++void OpenGlRenderer::setTextureAtlasLimits(TextureGroupSize maxSize, bool keepImages) {
++  m_maxTextureGroupSize = maxSize;
++  m_textureAtlasKeepImages = keepImages;
++}
++
+ void OpenGlRenderer::setMultiTexturingEnabled(bool enabled) {
+   m_useMultiTexturing = enabled;
+ }
+@@ -764,6 +769,8 @@ TextureGroupPtr OpenGlRenderer::createTextureGroup(TextureGroupSize textureSize,
+   // Large texture sizes are not always supported
+   if (textureSize == TextureGroupSize::Large && (m_limitTextureGroupSize || maxTextureSize < 4096))
+     textureSize = TextureGroupSize::Medium;
++  if ((int)textureSize > (int)m_maxTextureGroupSize)
++    textureSize = m_maxTextureGroupSize;
+ 
+   unsigned atlasNumCells;
+   if (textureSize == TextureGroupSize::Large)
+@@ -777,6 +784,7 @@ TextureGroupPtr OpenGlRenderer::createTextureGroup(TextureGroupSize textureSize,
+ 
+   auto glTextureGroup = make_shared<GlTextureGroup>(atlasNumCells);
+   glTextureGroup->textureAtlasSet.textureFiltering = filtering;
++  glTextureGroup->textureAtlasSet.setKeepImages(m_textureAtlasKeepImages);
+   m_liveTextureGroups.append(glTextureGroup);
+   return glTextureGroup;
+ }
+diff --git a/source/application/StarRenderer_opengl.hpp b/source/application/StarRenderer_opengl.hpp
+index 9f1127b..27682bc 100644
+--- a/source/application/StarRenderer_opengl.hpp
++++ b/source/application/StarRenderer_opengl.hpp
+@@ -46,6 +46,7 @@ public:
+ 
+   TexturePtr createTexture(Image const& texture, TextureAddressing addressing, TextureFiltering filtering) override;
+   void setSizeLimitEnabled(bool enabled) override;
++  void setTextureAtlasLimits(TextureGroupSize maxSize, bool keepImages) override;
+   void setMultiTexturingEnabled(bool enabled) override;
+   void setMultiSampling(unsigned multiSampling) override;
+   void setMainHDR(bool enabled) override;
+@@ -274,6 +275,8 @@ private:
+   Maybe<RectI> m_scissorRect;
+ 
+   bool m_limitTextureGroupSize;
++  TextureGroupSize m_maxTextureGroupSize = TextureGroupSize::Large;
++  bool m_textureAtlasKeepImages = true;
+   bool m_useMultiTexturing;
+   unsigned m_multiSampling; // if non-zero, is enabled and acts as sample count
+   bool m_hdrSetting;
+diff --git a/source/application/StarTextureAtlas.hpp b/source/application/StarTextureAtlas.hpp
+index c3b9558..4358b29 100644
+--- a/source/application/StarTextureAtlas.hpp
++++ b/source/application/StarTextureAtlas.hpp
+@@ -69,6 +69,13 @@ public:
+   unsigned textureFitTries() const;
+   void setTextureFitTries(unsigned textureFitTries);
+ 
++  // If false, the CPU-side copy of every atlas texture is not kept. This halves
++  // texture memory, but compressionPass() can then only free empty atlases
++  // instead of moving textures between them. Must be set before textures are
++  // added. Defaults to true.
++  bool keepImages() const;
++  void setKeepImages(bool keepImages);
++
+ protected:
+   virtual AtlasTextureHandle createAtlasTexture(Vec2U const& size, PixelFormat pixelFormat) = 0;
+   virtual void destroyAtlasTexture(AtlasTextureHandle const& atlasTexture) = 0;
+@@ -102,7 +109,9 @@ private:
+ 
+     bool expired() const override;
+ 
++    // Empty unless the owning set keeps images (needed to move it when compressing)
+     Image textureImage;
++    Vec2U textureSize;
+     AtlasPlacement atlasPlacement;
+     bool placementLocked = false;
+     bool textureExpired = false;
+@@ -116,6 +125,7 @@ private:
+   unsigned m_atlasCellSize;
+   unsigned m_atlasNumCells;
+   unsigned m_textureFitTries;
++  bool m_keepImages;
+ 
+   List<shared_ptr<TextureAtlas>> m_atlases;
+   HashSet<shared_ptr<TextureEntry>> m_textures;
+@@ -123,7 +133,7 @@ private:
+ 
+ template <typename AtlasTextureHandle>
+ TextureAtlasSet<AtlasTextureHandle>::TextureAtlasSet(unsigned cellSize, unsigned atlasNumCells)
+-  : m_atlasCellSize(cellSize), m_atlasNumCells(atlasNumCells), m_textureFitTries(3) {}
++  : m_atlasCellSize(cellSize), m_atlasNumCells(atlasNumCells), m_textureFitTries(3), m_keepImages(true) {}
+ 
+ template <typename AtlasTextureHandle>
+ Vec2U TextureAtlasSet<AtlasTextureHandle>::atlasTextureSize() const {
+@@ -171,7 +181,9 @@ auto TextureAtlasSet<AtlasTextureHandle>::addTexture(Image const& image, bool bo
+       return nullptr;
+ 
+     auto textureEntry = make_shared<TextureEntry>();
+-    textureEntry->textureImage = std::move(finalImage);
++    textureEntry->textureSize = finalImage.size();
++    if (m_keepImages)
++      textureEntry->textureImage = std::move(finalImage);
+     textureEntry->atlasPlacement = *placement;
+ 
+     m_textures.add(textureEntry);
+@@ -248,6 +260,10 @@ void TextureAtlasSet<AtlasTextureHandle>::compressionPass(size_t textureCount) {
+       continue;
+     }
+ 
++    // Without CPU copies textures can't be re-uploaded elsewhere.
++    if (!m_keepImages)
++      break;
++
+     // Loop over the currently loaded textures to find the smallest texture in
+     // the smallest atlas that is not locked.
+     TextureEntry* smallestTexture = nullptr;
+@@ -298,12 +314,22 @@ void TextureAtlasSet<AtlasTextureHandle>::setTextureFitTries(unsigned textureFit
+   m_textureFitTries = textureFitTries;
+ }
+ 
++template <typename AtlasTextureHandle>
++bool TextureAtlasSet<AtlasTextureHandle>::keepImages() const {
++  return m_keepImages;
++}
++
++template <typename AtlasTextureHandle>
++void TextureAtlasSet<AtlasTextureHandle>::setKeepImages(bool keepImages) {
++  m_keepImages = keepImages;
++}
++
+ template <typename AtlasTextureHandle>
+ Vec2U TextureAtlasSet<AtlasTextureHandle>::TextureEntry::imageSize() const {
+   if (atlasPlacement.borderPixels)
+-    return textureImage.size() - Vec2U(2, 2);
++    return textureSize - Vec2U(2, 2);
+   else
+-    return textureImage.size();
++    return textureSize;
+ }
+ 
+ template <typename AtlasTextureHandle>
+diff --git a/source/base/StarAssets.cpp b/source/base/StarAssets.cpp
+index 25f00cb..e32b011 100644
+--- a/source/base/StarAssets.cpp
++++ b/source/base/StarAssets.cpp
+@@ -581,6 +581,50 @@ Json Assets::fetchJson(Json const& v, String const& dir) const {
+     return v;
+ }
+ 
++Json Assets::scanJson(String const& path) const {
++  if (!m_settings.lowMemoryScan)
++    return json(path);
++
++  auto components = AssetPath::split(path);
++  validatePath(components, true, false);
++  if (AssetPath::isEmbedded(components.basePath))
++    return json(path);
++
++  {
++    MutexLocker assetsLocker(m_assetsMutex);
++    AssetId baseId{AssetType::Json, {components.basePath, {}, {}}};
++    if (auto p = m_assetsCache.ptr(baseId)) {
++      if (auto data = as<JsonData>(*p)) {
++        assetsLocker.unlock();
++        return components.subPath ? data->json.query(*components.subPath) : data->json;
++      }
++    }
++  }
++
++  // Same as loadJson, which also calls readJson without holding the assets mutex.
++  Json top;
++  try {
++    top = readJson(components.basePath);
++  } catch (StarException const& e) {
++    throw AssetException(strf("Could not read JSON asset {}", path), e);
++  }
++  return components.subPath ? top.query(*components.subPath) : top;
++}
++
++void Assets::queueScanJsons(StringList const& paths) const {
++  if (!m_settings.lowMemoryScan)
++    queueJsons(paths);
++}
++
++void Assets::queueScanJsons(CaseInsensitiveStringSet const& paths) const {
++  if (!m_settings.lowMemoryScan)
++    queueJsons(paths);
++}
++
++bool Assets::lowMemoryScan() const {
++  return m_settings.lowMemoryScan;
++}
++
+ void Assets::queueJsons(StringList const& paths) const {
+   queueAssets(paths.transformed([](String const& path) {
+     auto components = AssetPath::split(path);
+@@ -711,6 +755,35 @@ void Assets::clearCache() {
+   }
+ }
+ 
++String Assets::cacheStats() const {
++  MutexLocker assetsLocker(m_assetsMutex);
++  size_t counts[5] = {};
++  uint64_t imageBytes = 0, referenceBytes = 0, audioBytes = 0;
++  size_t uncompressedAudio = 0;
++  HashSet<Image const*> seenImages;
++  for (auto const& pair : m_assetsCache) {
++    counts[(size_t)pair.first.type]++;
++    if (auto image = as<ImageData>(pair.second)) {
++      // Alias entries share the image of another entry
++      if (image->image && seenImages.add(image->image.get())) {
++        uint64_t bytes = (uint64_t)image->image->width() * image->image->height() * image->image->bytesPerPixel();
++        imageBytes += bytes;
++        if (image->isReference)
++          referenceBytes += bytes;
++      }
++    } else if (auto audio = as<AudioData>(pair.second)) {
++      if (audio->audio && !audio->audio->compressed()) {
++        ++uncompressedAudio;
++        audioBytes += audio->audio->totalSamples() * audio->audio->channels() * sizeof(int16_t);
++      }
++    }
++  }
++  return strf("json {} | image {} ({:.1f} MB decoded, {:.1f} MB reference) | audio {} ({} uncompressed, {:.1f} MB) | font {} | bytes {} | queued {}",
++      counts[(size_t)AssetType::Json], counts[(size_t)AssetType::Image], imageBytes / 1048576.0, referenceBytes / 1048576.0,
++      counts[(size_t)AssetType::Audio], uncompressedAudio, audioBytes / 1048576.0,
++      counts[(size_t)AssetType::Font], counts[(size_t)AssetType::Bytes], m_queue.size());
++}
++
+ void Assets::cleanup() {
+   MutexLocker assetsLocker(m_assetsMutex);
+ 
+diff --git a/source/base/StarAssets.hpp b/source/base/StarAssets.hpp
+index 7b5ffa0..0e1d9d8 100644
+--- a/source/base/StarAssets.hpp
++++ b/source/base/StarAssets.hpp
+@@ -67,6 +67,11 @@ public:
+     // Number of background worker threads
+     unsigned workerPoolSize;
+ 
++    // Low memory mode: databases that scan every file of a type at startup
++    // read them through scanJson(), which does not populate the cache, and do
++    // not prefetch them with queueJsons(). Slower startup, much lower peak.
++    bool lowMemoryScan = false;
++
+     // If given, if an image is unable to load, will log the error and load
+     // this path instead
+     Maybe<String> missingImage;
+@@ -225,6 +230,15 @@ public:
+   void queueJsons(StringList const& paths) const;
+   void queueJsons(CaseInsensitiveStringSet const& paths) const;
+ 
++  // For startup scans that only extract a few fields from each file. Same
++  // result as json(), but when lowMemoryScan is set and the file is not cached
++  // already, it is read and parsed without being inserted into the cache.
++  Json scanJson(String const& path) const;
++  // queueJsons(), unless lowMemoryScan is set.
++  void queueScanJsons(StringList const& paths) const;
++  void queueScanJsons(CaseInsensitiveStringSet const& paths) const;
++  bool lowMemoryScan() const;
++
+   // Returns *either* an image asset or a sub-frame.  Frame files are JSON
+   // descriptor files that reference a particular image and label separate
+   // sub-rects of the image.  If the given path has a ':' sub-path, then the
+@@ -268,6 +282,10 @@ public:
+   // Clear all cached assets that are not queued, persistent, or broken.
+   void clearCache();
+ 
++  // One line summary of what the cache holds (counts per type, decoded image
++  // and audio bytes), for memory diagnostics.
++  String cacheStats() const;
++
+   // Run a cleanup pass and remove any assets past their time to live.
+   void cleanup();
+ 
+diff --git a/source/client/StarClientApplication.cpp b/source/client/StarClientApplication.cpp
+index 9b5b3a8..2a917ee 100644
+--- a/source/client/StarClientApplication.cpp
++++ b/source/client/StarClientApplication.cpp
+@@ -63,6 +63,8 @@ Json const AdditionalDefaultConfiguration = Json::parseJson(R"JSON(
+       "allowAssetsMismatch" : false,
+       "vsync" : true,
+       "limitTextureAtlasSize" : false,
++      "textureAtlasMaxSize" : "large",
++      "textureAtlasKeepImages" : true,
+       "useMultiTexturing" : true,
+       "audioChannelSeparation" : [-25, 25],
+ 
+@@ -282,6 +284,17 @@ void ClientApplication::renderInit(RendererPtr renderer) {
+   if (m_root->configuration()->get("limitTextureAtlasSize").optBool().value(false))
+     renderer->setSizeLimitEnabled(true);
+ 
++  {
++    // "small" = 1024^2 (4MB), "medium" = 2048^2 (16MB), "large" = 4096^2 (64MB) per atlas page
++    String atlasSize = m_root->configuration()->get("textureAtlasMaxSize").optString().value("large").toLower();
++    TextureGroupSize maxSize = TextureGroupSize::Large;
++    if (atlasSize == "small")
++      maxSize = TextureGroupSize::Small;
++    else if (atlasSize == "medium")
++      maxSize = TextureGroupSize::Medium;
++    renderer->setTextureAtlasLimits(maxSize, m_root->configuration()->get("textureAtlasKeepImages").optBool().value(true));
++  }
++
+   renderer->setMultiTexturingEnabled(m_root->configuration()->get("useMultiTexturing").optBool().value(true));
+ 
+   m_guiContext->renderInit(renderer);
+diff --git a/source/game/StarItemDatabase.cpp b/source/game/StarItemDatabase.cpp
+index 621b512..2e8b2d9 100644
+--- a/source/game/StarItemDatabase.cpp
++++ b/source/game/StarItemDatabase.cpp
+@@ -201,6 +201,10 @@ ItemDatabase::ItemConfig ItemDatabase::itemConfig(String const& itemName, Json p
+     itemConfig.config = Root::singleton().assets()->json(*data.assetsConfig);
+   itemConfig.directory = data.directory;
+   itemConfig.config = jsonMerge(itemConfig.config, data.customConfig);
++  // Object items reference the .object asset instead of keeping a private copy of
++  // the whole object config. Don't inherit object scripts (see addObjectDropItem).
++  if (data.type == ItemType::ObjectItem && data.assetsConfig && itemConfig.config.contains("scripts"))
++    itemConfig.config = itemConfig.config.eraseKey("scripts");
+   itemConfig.parameters = parameters;
+ 
+   if (auto builder = itemConfig.config.optString("builder")) {
+@@ -578,7 +582,7 @@ void ItemDatabase::addItemSet(ItemType type, String const& extension) {
+   for (auto& file : assets->scanExtension(extension)) {
+     ItemData data;
+     try {
+-      auto config = assets->json(file);
++      auto config = assets->scanJson(file);
+       data.type = type;
+       data.assetsConfig = file;
+       data.name = config.get("itemName").toString();
+@@ -611,22 +615,23 @@ void ItemDatabase::addObjectDropItem(String const& objectPath, Json const& objec
+   data.agingScripts = objectConfig.opt("itemAgingScripts").apply(jsonToStringList).value();
+   data.directory = AssetPath::directory(objectPath);
+   data.filename = AssetPath::filename(objectPath);
+-  JsonObject customConfig = objectConfig.toObject();
+-  if (!customConfig.contains("inventoryIcon")) {
++
++  // Low memory: instead of copying the full object config into the item database
++  // (which pins every .object JSON tree in memory forever), only remember the
++  // asset path plus the few keys that differ. itemConfig() merges them on demand
++  // and strips "scripts" for object items.
++  data.assetsConfig = objectPath;
++  JsonObject customConfig;
++  if (!objectConfig.contains("inventoryIcon")) {
+     customConfig["inventoryIcon"] = assets->json("/objects/defaultParameters.config:missingIcon");
+     Logger::warn(strf("Missing inventoryIcon for {}, using default", data.name).c_str());
+   }
+   customConfig["itemName"] = data.name;
+-  if (!customConfig.contains("tooltipKind"))
++  if (!objectConfig.contains("tooltipKind"))
+     customConfig["tooltipKind"] = "object";
+ 
+-  if (!customConfig.contains("printable"))
+-    customConfig["printable"] = customConfig.contains("price");
+-
+-  // Don't inherit object scripts. this is kind of a crappy solution to prevent
+-  // ObjectItems (which are firable and therefore scripted) from trying to
+-  // execute scripts intended for objects
+-  customConfig.remove("scripts");
++  if (!objectConfig.contains("printable"))
++    customConfig["printable"] = objectConfig.contains("price");
+ 
+   data.customConfig = std::move(customConfig);
+ 
+@@ -642,7 +647,7 @@ void ItemDatabase::scanItems() {
+   List<std::pair<ItemType, String>> itemSets;
+   auto scanItemType = [&itemSets, assets](ItemType type, String const& extension) {
+     itemSets.append(make_pair(type, extension));
+-    assets->queueJsons(assets->scanExtension(extension));
++    assets->queueScanJsons(assets->scanExtension(extension));
+   };
+ 
+   scanItemType(ItemType::Generic, "item");
+@@ -676,11 +681,16 @@ void ItemDatabase::scanItems() {
+ void ItemDatabase::addObjectItems() {
+   auto objectDatabase = Root::singleton().objectDatabase();
+ 
++  auto assets = Root::singleton().assets();
+   for (auto const& objectName : objectDatabase->allObjects()) {
+-    auto objectConfig = objectDatabase->getConfig(objectName);
+-
+-    if (objectConfig->hasObjectItem)
+-      addObjectDropItem(objectConfig->path, objectConfig->config);
++    // Read the raw JSON instead of building a full ObjectConfig (orientations,
++    // image space scans...) for every object in the game at startup.
++    auto objectPath = objectDatabase->objectPath(objectName);
++    if (!objectPath)
++      continue;
++    Json objectConfig = assets->scanJson(*objectPath);
++    if (objectConfig.getBool("hasObjectItem", true))
++      addObjectDropItem(*objectPath, objectConfig);
+   }
+ }
+ 
+diff --git a/source/game/StarObjectDatabase.cpp b/source/game/StarObjectDatabase.cpp
+index e954933..cda9f29 100644
+--- a/source/game/StarObjectDatabase.cpp
++++ b/source/game/StarObjectDatabase.cpp
+@@ -320,10 +320,10 @@ ObjectDatabase::ObjectDatabase() : m_rebuilder(make_shared<Rebuilder>("object"))
+   auto assets = Root::singleton().assets();
+ 
+   auto& files = assets->scanExtension("object");
+-  assets->queueJsons(files);
++  assets->queueScanJsons(files);
+   for (auto& file : files) {
+     try {
+-      String name = assets->json(file).getString("objectName");
++      String name = assets->scanJson(file).getString("objectName");
+       if (m_paths.contains(name))
+         Logger::error("Object {} defined twice, second time from {}", name, file);
+       else
+@@ -349,6 +349,10 @@ bool ObjectDatabase::isObject(String const& objectName) const {
+   return m_paths.contains(objectName);
+ }
+ 
++Maybe<String> ObjectDatabase::objectPath(String const& objectName) const {
++  return m_paths.maybe(objectName);
++}
++
+ ObjectConfigPtr ObjectDatabase::getConfig(String const& objectName) const {
+   MutexLocker locker(m_cacheMutex);
+   return m_configCache.get(objectName,
+diff --git a/source/game/StarObjectDatabase.hpp b/source/game/StarObjectDatabase.hpp
+index a4b2f3b..db446b2 100644
+--- a/source/game/StarObjectDatabase.hpp
++++ b/source/game/StarObjectDatabase.hpp
+@@ -194,6 +194,8 @@ public:
+ 
+   StringList allObjects() const;
+   bool isObject(String const& name) const;
++  // Asset path of the .object file, without building (and caching) the full ObjectConfig.
++  Maybe<String> objectPath(String const& name) const;
+ 
+   ObjectConfigPtr getConfig(String const& objectName) const;
+   List<ObjectOrientationPtr> const& getOrientations(String const& objectName) const;
+diff --git a/source/game/StarRoot.cpp b/source/game/StarRoot.cpp
+index 20a618d..a225be1 100644
+--- a/source/game/StarRoot.cpp
++++ b/source/game/StarRoot.cpp
+@@ -129,6 +129,8 @@ Root::Root(Settings settings) : RootBase() {
+           if (AssetsPtr assets = m_assets) {
+             locker.unlock();
+             assets->cleanup();
++            if (m_settings.logLevel <= LogLevel::Debug)
++              Logger::debug("Assets cache: {}", assets->cacheStats());
+           }
+         }
+         {
+diff --git a/source/game/StarRootLoader.cpp b/source/game/StarRootLoader.cpp
+index bcc2560..a04d361 100644
+--- a/source/game/StarRootLoader.cpp
++++ b/source/game/StarRootLoader.cpp
+@@ -19,6 +19,9 @@ Json const BaseAssetsSettings = Json::parseJson(R"JSON(
+ 
+       "workerPoolSize" : 2,
+ 
++      // Read startup database scans without caching every file (see Assets::scanJson).
++      "lowMemoryScan" : false,
++
+       "pathIgnore" : [
+         "/\\.",
+         "/~",
+@@ -183,6 +186,7 @@ Root::Settings RootLoader::rootSettingsForOptions(Options const& options) const
+     rootSettings.assetsSettings.referenceImagePixelBudget = assetsSettings.getUInt("referenceImagePixelBudget");
+     rootSettings.assetsSettings.audioDecompressLimit = assetsSettings.getFloat("audioDecompressLimit");
+     rootSettings.assetsSettings.workerPoolSize = assetsSettings.getUInt("workerPoolSize");
++    rootSettings.assetsSettings.lowMemoryScan = assetsSettings.getBool("lowMemoryScan", false);
+     rootSettings.assetsSettings.missingImage = assetsSettings.optString("missingImage");
+     rootSettings.assetsSettings.missingAudio = assetsSettings.optString("missingAudio");
+     rootSettings.assetsSettings.pathIgnore = jsonToStringList(assetsSettings.get("pathIgnore"));
+diff --git a/source/rendering/StarAssetTextureGroup.cpp b/source/rendering/StarAssetTextureGroup.cpp
+index ebba912..08641d3 100644
+--- a/source/rendering/StarAssetTextureGroup.cpp
++++ b/source/rendering/StarAssetTextureGroup.cpp
+@@ -54,7 +54,7 @@ void AssetTextureGroup::cleanup(int64_t textureTimeout) {
+     liveTextures.sort();
+ 
+     eraseWhere(m_textureDeduplicationMap, [&](auto const& p) {
+-        return !liveTextures.containsSorted(p.second.get());
++        return p.second.first.expired() || !liveTextures.containsSorted(p.second.second.get());
+       });
+   }
+ }
+@@ -80,15 +80,19 @@ TexturePtr AssetTextureGroup::loadTexture(AssetPath const& imagePath, bool tryTe
+   // to the same underlying cached image.  We should not make duplicate entries
+   // in the texture group for these, so we keep track of the image pointers
+   // returned to deduplicate them.
+-  if (auto existingTexture = m_textureDeduplicationMap.value(image)) {
+-    m_textureMap.add(imagePath, {existingTexture, Time::monotonicMilliseconds()});
+-    return existingTexture;
+-  } else {
+-    auto texture = m_textureGroup->create(*image);
+-    m_textureMap.add(imagePath, {texture, Time::monotonicMilliseconds()});
+-    m_textureDeduplicationMap.add(image, texture);
+-    return texture;
++  if (auto existing = m_textureDeduplicationMap.ptr(image.get())) {
++    if (existing->first.lock() == image) {
++      m_textureMap.add(imagePath, {existing->second, Time::monotonicMilliseconds()});
++      return existing->second;
++    }
++    // Stale entry: the old image was freed and its address reused.
++    m_textureDeduplicationMap.remove(image.get());
+   }
++
++  auto texture = m_textureGroup->create(*image);
++  m_textureMap.add(imagePath, {texture, Time::monotonicMilliseconds()});
++  m_textureDeduplicationMap.add(image.get(), {image, texture});
++  return texture;
+ }
+ 
+ }
+diff --git a/source/rendering/StarAssetTextureGroup.hpp b/source/rendering/StarAssetTextureGroup.hpp
+index 870b695..c29afc8 100644
+--- a/source/rendering/StarAssetTextureGroup.hpp
++++ b/source/rendering/StarAssetTextureGroup.hpp
+@@ -41,7 +41,10 @@ private:
+ 
+   TextureGroupPtr m_textureGroup;
+   HashMap<AssetPath, pair<TexturePtr, int64_t>> m_textureMap;
+-  HashMap<ImageConstPtr, TexturePtr> m_textureDeduplicationMap;
++  // Keyed by raw image pointer with a weak reference, so that a loaded texture
++  // does not pin the CPU-side image in the Assets cache (which would double
++  // texture memory). The weak_ptr guards against address reuse.
++  HashMap<Image const*, pair<weak_ptr<Image const>, TexturePtr>> m_textureDeduplicationMap;
+   TrackerListenerPtr m_reloadTracker;
+   // When the last full pass over the textures ran. Expiry is measured in seconds, so
+   // cleanup() does not need to walk every texture on every call.
+-- 
+2.56.1
+

@@ -1,0 +1,1684 @@
+From 0a74ab7e2142b8e320d91a3700f47f0d70c7022a Mon Sep 17 00:00:00 2001
+From: sergey <sofunnyhell@gmail.com>
+Date: Wed, 30 Dec 2026 22:41:44 +0300
+Subject: [PATCH 2/3] Lazy game databases and smaller world tiles for low
+ memory
+
+- WorldTile::collisionCache is a heap List instead of an inline
+  StaticList<CollisionBlock, 4>: ServerTile 280 -> 120 bytes and
+  ClientTile 260 -> 100 bytes on 32-bit. TileDamageStatus reordered.
+- Npc, Projectile, Monster (types and parts), Behavior, QuestTemplate
+  and Stagehand databases keep only name -> asset path. Configs are read
+  through Assets and parsed results kept in TTL caches while in use;
+  behavior trees are built on first use instead of all at startup.
+- All database constructors read files through scanJson/queueScanJsons.
+- ItemDatabase drops item and asset caches every 256 items while
+  scanning recipes/blueprints in lowMemoryScan mode.
+- TextureAtlasSet unit tests.
+- doc/vita-lowmem.md: sections 1.5, 1.6.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ doc/vita-lowmem.md                        |  64 +++++++--
+ source/base/StarAssets.cpp                |   2 +-
+ source/base/StarAssets.hpp                |   2 +-
+ source/game/StarAiDatabase.cpp            |   4 +-
+ source/game/StarBehaviorDatabase.cpp      |  41 +++---
+ source/game/StarBehaviorDatabase.hpp      |  15 +-
+ source/game/StarBiomeDatabase.cpp         |   4 +-
+ source/game/StarCodexDatabase.cpp         |   4 +-
+ source/game/StarCollectionDatabase.cpp    |   4 +-
+ source/game/StarDamageDatabase.cpp        |   4 +-
+ source/game/StarDungeonGenerator.cpp      |   2 +-
+ source/game/StarEffectSourceDatabase.cpp  |   4 +-
+ source/game/StarItemDatabase.cpp          |  19 ++-
+ source/game/StarItemDatabase.hpp          |   5 +
+ source/game/StarLiquidsDatabase.cpp       |   4 +-
+ source/game/StarMaterialDatabase.cpp      |   8 +-
+ source/game/StarMonsterDatabase.cpp       | 164 +++++++++++++---------
+ source/game/StarMonsterDatabase.hpp       |  21 ++-
+ source/game/StarNameGenerator.cpp         |   4 +-
+ source/game/StarNpcDatabase.cpp           |  13 +-
+ source/game/StarNpcDatabase.hpp           |   5 +-
+ source/game/StarParticleDatabase.cpp      |   4 +-
+ source/game/StarPlantDatabase.cpp         |  16 +--
+ source/game/StarProjectileDatabase.cpp    |  50 ++++---
+ source/game/StarProjectileDatabase.hpp    |  17 ++-
+ source/game/StarQuestTemplateDatabase.cpp |  35 ++++-
+ source/game/StarQuestTemplateDatabase.hpp |  10 +-
+ source/game/StarRadioMessageDatabase.cpp  |   2 +-
+ source/game/StarRoot.cpp                  |  21 +++
+ source/game/StarSpawnTypeDatabase.cpp     |   4 +-
+ source/game/StarSpeciesDatabase.cpp       |   4 +-
+ source/game/StarStagehandDatabase.cpp     |  13 +-
+ source/game/StarStagehandDatabase.hpp     |   3 +-
+ source/game/StarStatisticsDatabase.cpp    |   8 +-
+ source/game/StarStatusEffectDatabase.cpp  |   4 +-
+ source/game/StarStoredFunctions.cpp       |  12 +-
+ source/game/StarTechDatabase.cpp          |   4 +-
+ source/game/StarTenantDatabase.cpp        |   4 +-
+ source/game/StarTerrainDatabase.cpp       |   8 +-
+ source/game/StarTileDamage.hpp            |   7 +-
+ source/game/StarTreasure.cpp              |   8 +-
+ source/game/StarVehicleDatabase.cpp       |   4 +-
+ source/game/StarWorldTiles.hpp            |   6 +-
+ source/test/CMakeLists.txt                |   4 +
+ source/test/texture_atlas_test.cpp        | 101 +++++++++++++
+ 45 files changed, 526 insertions(+), 216 deletions(-)
+ create mode 100644 source/test/texture_atlas_test.cpp
+
+diff --git a/doc/vita-lowmem.md b/doc/vita-lowmem.md
+index 0a72525..a9dabeb 100644
+--- a/doc/vita-lowmem.md
++++ b/doc/vita-lowmem.md
+@@ -77,6 +77,48 @@ Large-атласы создают 3 группы (тайлы, мир, окруж
+ ### 1.4 Диагностика
+ * `Assets::cacheStats()` + debug-лог из maintenance-потока `Root`.
+ 
++### 1.5 Тайлы мира: кэш коллизий вынесен из тайла
++`WorldTile::collisionCache` был `StaticList<CollisionBlock, 4>` прямо внутри
++тайла. Теперь это `List<CollisionBlock>`: память выделяется только у тайлов,
++для которых коллизия реально посчитана, а это почти всегда один блок.
++`TileDamageStatus` переупорядочен, чтобы убрать выравнивание.
++
++| 32-бит | было | стало |
++|---|---|---|
++| `ServerTile` | 280 Б | **120 Б** |
++| `ClientTile` | 260 Б | **100 Б** |
++| `TileDamageStatus` | 28 Б | 24 Б |
++
++У твёрдого тайла с посчитанной коллизией добавляется одна аллокация
++(~40 Б + оверхед malloc), но пустые и неопрошенные тайлы стали в 2.3–2.6 раза
++меньше. Сектор 32×32: ~280 → ~120 КБ на сервере и ~260 → ~100 КБ на клиенте.
++
++### 1.6 Базы данных больше не держат все конфиги
++Постоянно хранится только индекс «имя → путь к ассету». Сами конфиги берутся
++через `Assets` (TTL-кэш), а разобранные структуры лежат в `HashTtlCache` и
++держатся, пока кто-то ими пользуется (`!unique()`). Чистит их
++maintenance-поток `Root`.
++
++| База | Что было в памяти постоянно | Сейчас |
++|---|---|---|
++| `NpcDatabase` | JSON всех `.npctype` | пути |
++| `ProjectileDatabase` | `ProjectileConfig` всех снарядов | пути + TTL-кэш |
++| `MonsterDatabase` | все `.monstertype` (с `baseParameters`) и все `.monsterpart` | пути + TTL-кэш типов, части читаются при генерации |
++| `BehaviorDatabase` | JSON всех `.behavior` + **все деревья, построенные на старте** (модули инлайнятся → дублирование) | пути + деревья строятся при первом запросе, TTL-кэш |
++| `QuestTemplateDatabase` | все шаблоны квестов вместе с полным JSON | пути + TTL-кэш |
++| `StagehandDatabase` | JSON всех `.stagehand` | пути |
++
++Все остальные базы читают файлы на старте через `scanJson`/`queueScanJsons`,
++так что при `lowMemoryScan` нет пика из-за кэша ассетов. Кроме того,
++`ItemDatabase` при сканировании рецептов и чертежей каждые 256 предметов
++сбрасывает кэш предметов и ассетов (`scanCheckpoint`).
++
++Что изменилось в поведении: ошибки в конфигах этих типов (кроме дублей имён)
++теперь всплывают при первом использовании, а не на старте. Для квестов
++битый шаблон логируется, и `questTemplate()` возвращает `null`, как для
++неизвестного id. Выбор частей монстров детерминирован так же, как раньше:
++`randFrom` по тому же упорядоченному `Map` имён.
++
+ ---
+ 
+ ## 2. Рекомендуемые конфиги
+@@ -117,7 +159,7 @@ CMake: `-DSTAR_STREAM_AUDIO=ON`, без jemalloc/mimalloc/rpmalloc.
+ 
+ ## 3. Что ещё делать, по убыванию выгоды
+ 
+-### 3.1 Тайлы мира: кэш коллизий внутри каждого тайла
++### 3.1 Тайлы мира: кэш коллизий внутри каждого тайла (*частично сделано, см. 1.5*)
+ `sizeof` на 32-бит: `ServerTile` = **280 Б**, `ClientTile` = **260 Б**.
+ Из них `WorldTile::collisionCache`
+ (`StaticList<CollisionBlock, 4>`) = **164 Б**, а каждый `CollisionBlock`
+@@ -127,7 +169,7 @@ CMake: `-DSTAR_STREAM_AUDIO=ON`, без jemalloc/mimalloc/rpmalloc.
+ Сектор 32×32 = ~280 КБ на сервере + ~260 КБ на клиенте (в одиночной игре мир
+ существует **дважды**: локальный `UniverseServer` + `WorldClient`).
+ 
+-Что сделать: вынести `collisionCache` из тайла в отдельный кэш по секторам,
++Осталось (если 1.5 мало): вынести `collisionCache` из тайла совсем, в отдельный кэш по секторам,
+ который считается лениво (`HashMap<Sector, Array<...>>` с TTL) или на лету для
+ запрошенного прямоугольника. Тогда тайл 260–280 Б → ~90–110 Б (**в 2.5–3 раза
+ меньше**). `TileDamageStatus` (28 Б ×2) тоже можно вынести в разреженную
+@@ -138,15 +180,15 @@ CMake: `-DSTAR_STREAM_AUDIO=ON`, без jemalloc/mimalloc/rpmalloc.
+ * `/client.config` → `windowMonitoringBorder` (запас вокруг экрана).
+ * `/universe_server.config`, `/worldserver.config` → лимиты спавна и монстров.
+ 
+-### 3.2 Базы данных, которые держат все конфиги вечно
+-Сделано только для Item/Object. По тому же принципу (`m_paths` + `HashTtlCache`,
+-как в `ObjectDatabase`) надо переделать базы, которые в конструкторе парсят и
+-**хранят** каждый файл:
+-`MonsterDatabase` (типы + части), `NpcDatabase`, `ProjectileDatabase`,
+-`BehaviorDatabase`, `StatusEffectDatabase`, `TreasureDatabase`, `PlantDatabase`,
+-`BiomeDatabase`, `CodexDatabase`, `TechDatabase`, `QuestTemplateDatabase`,
+-`StoredFunctions`. Везде, где есть `scanExtension` + `queueJsons`, заодно
+-перейти на `queueScanJsons`/`scanJson`.
++### 3.2 Базы данных, которые держат все конфиги вечно (*в основном сделано, см. 1.6*)
++Осталось: `StatusEffectDatabase` (`UniqueStatusEffectConfig` с JSON),
++`CodexDatabase` (тексты всех кодексов; `allCodexes()` отдаёт всю карту, так что
++понадобится менять API), `PlantDatabase`, `BiomeDatabase`, `TechDatabase`,
++`TreasureDatabase`, `SpeciesDatabase`. Скорее всего, они меньше первой группы,
++так что сначала замерить (п. 0).
++
++Мелочь: каждый `HashTtlCache` использует `BlockAllocator` на 1024 элемента,
++то есть при первой вставке выделяется ~40 КБ. Кэшей сейчас около десятка.
+ 
+ ### 3.3 Индекс ассетов
+ `Assets::m_files` + `m_filesByExtension` + `PackedAssetSource::m_index`:
+diff --git a/source/base/StarAssets.cpp b/source/base/StarAssets.cpp
+index e32b011..864b81a 100644
+--- a/source/base/StarAssets.cpp
++++ b/source/base/StarAssets.cpp
+@@ -742,7 +742,7 @@ IODevicePtr Assets::openFile(String const& path) const {
+   return open(path);
+ }
+ 
+-void Assets::clearCache() {
++void Assets::clearCache() const {
+   MutexLocker assetsLocker(m_assetsMutex);
+ 
+   // Clear all assets that are not queued or broken.
+diff --git a/source/base/StarAssets.hpp b/source/base/StarAssets.hpp
+index 0e1d9d8..c86e887 100644
+--- a/source/base/StarAssets.hpp
++++ b/source/base/StarAssets.hpp
+@@ -280,7 +280,7 @@ public:
+   IODevicePtr openFile(String const& basePath) const;
+ 
+   // Clear all cached assets that are not queued, persistent, or broken.
+-  void clearCache();
++  void clearCache() const;
+ 
+   // One line summary of what the cache holds (counts per type, decoded image
+   // and audio bytes), for memory diagnostics.
+diff --git a/source/game/StarAiDatabase.cpp b/source/game/StarAiDatabase.cpp
+index e918396..00827d9 100644
+--- a/source/game/StarAiDatabase.cpp
++++ b/source/game/StarAiDatabase.cpp
+@@ -11,10 +11,10 @@ AiDatabase::AiDatabase() {
+   auto config = assets->json("/ai/ai.config");
+ 
+   auto& missions = assets->scanExtension("aimission");
+-  assets->queueJsons(missions);
++  assets->queueScanJsons(missions);
+ 
+   for (auto const& file : missions) {
+-    if (auto config = assets->json(file)) {
++    if (auto config = assets->scanJson(file)) {
+       auto mission = parseMission(config);
+       m_missions[mission.missionName] = mission;
+     }
+diff --git a/source/game/StarBehaviorDatabase.cpp b/source/game/StarBehaviorDatabase.cpp
+index 2246652..e4048e9 100644
+--- a/source/game/StarBehaviorDatabase.cpp
++++ b/source/game/StarBehaviorDatabase.cpp
+@@ -152,10 +152,10 @@ BehaviorDatabase::BehaviorDatabase() {
+   auto assets = Root::singleton().assets();
+ 
+   auto& nodeFiles = assets->scanExtension("nodes");
+-  assets->queueJsons(nodeFiles);
++  assets->queueScanJsons(nodeFiles);
+   for (String const& file : nodeFiles) {
+     try {
+-      Json nodes = assets->json(file);
++      Json nodes = assets->scanJson(file);
+       for (auto& node : nodes.toObject()) {
+         StringMap<NodeParameter> parameters;
+         for (auto p : node.second.getObject("properties", {}))
+@@ -175,32 +175,38 @@ BehaviorDatabase::BehaviorDatabase() {
+   }
+ 
+   auto& behaviorFiles = assets->scanExtension("behavior");
+-  assets->queueJsons(behaviorFiles);
++  assets->queueScanJsons(behaviorFiles);
+   for (auto const& file : behaviorFiles) {
+     try {
+-      auto config = assets->json(file);
++      auto config = assets->scanJson(file);
+       auto name = config.getString("name");
+ 
+-      if (m_configs.contains(name))
++      if (m_paths.contains(name))
+         throw StarException(strf("Duplicate behavior tree \'{}\'", name));
+ 
+-      m_configs[name] = config;
++      m_paths[name] = file;
+     } catch (StarException const& e) {
+       throw StarException(strf("Could not load behavior file \'{}\'", file), e);
+     }
+   }
++}
+ 
+-  for (auto& pair : m_configs) {
+-    if (!m_behaviors.contains(pair.first))
+-      loadTree(pair.first);
+-  }
++void BehaviorDatabase::cleanup() {
++  MutexLocker locker(m_behaviorsMutex);
++  m_behaviors.cleanup([](String const&, BehaviorTreeConstPtr const& tree) {
++      return !tree.unique();
++    });
+ }
+ 
+ BehaviorTreeConstPtr BehaviorDatabase::behaviorTree(String const& name) const {
+-  if (!m_behaviors.contains(name))
++  // Check the name before locking, behaviorConfig would throw the same.
++  if (!m_paths.contains(name))
+     throw StarException(strf("No such behavior tree \'{}\'", name));
+ 
+-  return m_behaviors.get(name);
++  MutexLocker locker(m_behaviorsMutex);
++  return m_behaviors.get(name, [this](String const& name) {
++      return buildTree(behaviorConfig(name));
++    });
+ }
+ 
+ BehaviorTreeConstPtr BehaviorDatabase::buildTree(Json const& config, StringMap<NodeParameterValue> const& overrides) const {
+@@ -218,14 +224,11 @@ BehaviorTreeConstPtr BehaviorDatabase::buildTree(Json const& config, StringMap<N
+ }
+ 
+ Json BehaviorDatabase::behaviorConfig(String const& name) const {
+-  if (!m_configs.contains(name))
++  auto path = m_paths.ptr(name);
++  if (!path)
+     throw StarException(strf("No such behavior tree \'{}\'", name));
+ 
+-  return m_configs.get(name);
+-}
+-
+-void BehaviorDatabase::loadTree(String const& name) {
+-  m_behaviors.set(name, buildTree(m_configs.get(name)));
++  return Root::singleton().assets()->json(*path);
+ }
+ 
+ CompositeNode BehaviorDatabase::compositeNode(Json const& config, StringMap<NodeParameter> parameters, StringMap<NodeParameterValue> const& treeParameters, BehaviorTree& tree) const {
+@@ -262,7 +265,7 @@ BehaviorNodeConstPtr BehaviorDatabase::behaviorNode(Json const& json, StringMap<
+       for (auto p : parameterConfig)
+         moduleParameters.set(p.first, replaceBehaviorTag(nodeParameterValueFromJson(p.second), treeParameters));
+ 
+-      BehaviorTree module = *buildTree(m_configs.get(name), moduleParameters);
++      BehaviorTree module = *buildTree(behaviorConfig(name), moduleParameters);
+       tree.scripts.addAll(module.scripts);
+       tree.functions.addAll(module.functions);
+ 
+diff --git a/source/game/StarBehaviorDatabase.hpp b/source/game/StarBehaviorDatabase.hpp
+index 6892bf6..902e988 100644
+--- a/source/game/StarBehaviorDatabase.hpp
++++ b/source/game/StarBehaviorDatabase.hpp
+@@ -2,6 +2,8 @@
+ 
+ #include "StarGameTypes.hpp"
+ #include "StarJson.hpp"
++#include "StarThread.hpp"
++#include "StarTtlCache.hpp"
+ 
+ namespace Star {
+ 
+@@ -132,18 +134,23 @@ class BehaviorDatabase {
+ public:
+   BehaviorDatabase();
+ 
++  // Drops built trees that nothing uses any more.
++  void cleanup();
++
+   BehaviorTreeConstPtr behaviorTree(String const& name) const;
+   BehaviorTreeConstPtr buildTree(Json const& config, StringMap<NodeParameterValue> const& overrides = {}) const;
+   Json behaviorConfig(String const& name) const;
+ 
+ private:
+-  StringMap<Json> m_configs;
+-  StringMap<BehaviorTreeConstPtr> m_behaviors;
++  // Behavior name -> .behavior asset path. Configs are read through Assets
++  // (TTL cached) and trees are built on first use, then kept while in use,
++  // instead of building and keeping every behavior tree of the game.
++  StringMap<String> m_paths;
++  mutable Mutex m_behaviorsMutex;
++  mutable HashTtlCache<String, BehaviorTreeConstPtr> m_behaviors;
+   StringMap<StringMap<NodeParameter>> m_nodeParameters;
+   StringMap<StringMap<NodeOutput>> m_nodeOutput;
+ 
+-  void loadTree(String const& name);
+-
+   // constructs node variants
+   CompositeNode compositeNode(Json const& config, StringMap<NodeParameter> parameters, StringMap<NodeParameterValue> const& treeParameters, BehaviorTree& tree) const;
+   BehaviorNodeConstPtr behaviorNode(Json const& json, StringMap<NodeParameterValue> const& treeParameters, BehaviorTree& tree) const;
+diff --git a/source/game/StarBiomeDatabase.cpp b/source/game/StarBiomeDatabase.cpp
+index df829e9..7b22b15 100644
+--- a/source/game/StarBiomeDatabase.cpp
++++ b/source/game/StarBiomeDatabase.cpp
+@@ -16,9 +16,9 @@ BiomeDatabase::BiomeDatabase() {
+   // 'type' here is the extension of the file, and determines the selector type
+   auto scanFiles = [=](String const& type, ConfigMap& map) {
+     auto& files = assets->scanExtension(type);
+-    assets->queueJsons(files);
++    assets->queueScanJsons(files);
+     for (auto& path : files) {
+-      auto parameters = assets->json(path);
++      auto parameters = assets->scanJson(path);
+       if (parameters.isNull())
+         continue;
+ 
+diff --git a/source/game/StarCodexDatabase.cpp b/source/game/StarCodexDatabase.cpp
+index 3995daf..7f05ffc 100644
+--- a/source/game/StarCodexDatabase.cpp
++++ b/source/game/StarCodexDatabase.cpp
+@@ -9,10 +9,10 @@ CodexDatabase::CodexDatabase() {
+   auto assets = Root::singleton().assets();
+   auto& files = assets->scanExtension("codex");
+   auto codexConfig = assets->json("/codex.config");
+-  assets->queueJsons(files);
++  assets->queueScanJsons(files);
+   for (auto& file : files) {
+     try {
+-      auto codexJson = assets->json(file);
++      auto codexJson = assets->scanJson(file);
+       codexJson = codexJson.set("icon",
+           AssetPath::relativeTo(AssetPath::directory(file), codexJson.getString("icon", codexConfig.getString("defaultIcon"))));
+ 
+diff --git a/source/game/StarCollectionDatabase.cpp b/source/game/StarCollectionDatabase.cpp
+index d2b6161..9f7a42b 100644
+--- a/source/game/StarCollectionDatabase.cpp
++++ b/source/game/StarCollectionDatabase.cpp
+@@ -24,9 +24,9 @@ Collectable::Collectable(String const& name, int order, String const& title, Str
+ CollectionDatabase::CollectionDatabase() {
+   auto assets = Root::singleton().assets();
+   auto& files = assets->scanExtension("collection");
+-  assets->queueJsons(files);
++  assets->queueScanJsons(files);
+   for (auto& file : files) {
+-    auto config = assets->json(file);
++    auto config = assets->scanJson(file);
+ 
+     Collection collection;
+ 
+diff --git a/source/game/StarDamageDatabase.cpp b/source/game/StarDamageDatabase.cpp
+index a678b2a..55b782e 100644
+--- a/source/game/StarDamageDatabase.cpp
++++ b/source/game/StarDamageDatabase.cpp
+@@ -19,9 +19,9 @@ DamageDatabase::DamageDatabase() {
+   }
+ 
+   auto& files = assets->scanExtension("damage");
+-  assets->queueJsons(files);
++  assets->queueScanJsons(files);
+   for (auto& file : files) {
+-    auto config = assets->json(file);
++    auto config = assets->scanJson(file);
+     String name = config.getString("kind");
+     if (m_damageKinds.contains(name))
+       throw StarException(strf("Duplicate damage kind Name {}. configfile {}", name, file));
+diff --git a/source/game/StarDungeonGenerator.cpp b/source/game/StarDungeonGenerator.cpp
+index 7905fee..eecb25d 100644
+--- a/source/game/StarDungeonGenerator.cpp
++++ b/source/game/StarDungeonGenerator.cpp
+@@ -1308,7 +1308,7 @@ DungeonDefinitions::DungeonDefinitions() : m_paths(), m_cacheMutex(), m_definiti
+   auto assets = Root::singleton().assets();
+ 
+   for (auto& file : assets->scan(".dungeon")) {
+-    Json dungeon = assets->json(file);
++    Json dungeon = assets->scanJson(file);
+     m_paths.insert(dungeon.get("metadata").getString("name"), file);
+   }
+ }
+diff --git a/source/game/StarEffectSourceDatabase.cpp b/source/game/StarEffectSourceDatabase.cpp
+index af01402..3017895 100644
+--- a/source/game/StarEffectSourceDatabase.cpp
++++ b/source/game/StarEffectSourceDatabase.cpp
+@@ -13,9 +13,9 @@ EffectSourceDatabase::EffectSourceDatabase() {
+   auto assets = Root::singleton().assets();
+ 
+   auto& files = assets->scanExtension("effectsource");
+-  assets->queueJsons(files);
++  assets->queueScanJsons(files);
+   for (auto const& file : files) {
+-    auto sourceConfig = make_shared<EffectSourceConfig>(assets->json(file));
++    auto sourceConfig = make_shared<EffectSourceConfig>(assets->scanJson(file));
+     if (m_sourceConfigs.contains(sourceConfig->kind()))
+       throw StarException(
+           strf("Duplicate effect source asset kind Name {}. configfile {}", sourceConfig->kind(), file));
+diff --git a/source/game/StarItemDatabase.cpp b/source/game/StarItemDatabase.cpp
+index 2e8b2d9..4941660 100644
+--- a/source/game/StarItemDatabase.cpp
++++ b/source/game/StarItemDatabase.cpp
+@@ -577,6 +577,19 @@ ItemRecipe ItemDatabase::makeRecipe(List<ItemDescriptor> inputs, ItemDescriptor
+   return res;
+ }
+ 
++void ItemDatabase::scanCheckpoint() {
++  size_t const ItemsPerCheckpoint = 256;
++  auto assets = Root::singleton().assets();
++  if (!assets->lowMemoryScan() || ++m_scanCounter % ItemsPerCheckpoint != 0)
++    return;
++
++  {
++    MutexLocker locker(m_cacheMutex);
++    m_itemCache.clear();
++  }
++  assets->clearCache();
++}
++
+ void ItemDatabase::addItemSet(ItemType type, String const& extension) {
+   auto assets = Root::singleton().assets();
+   for (auto& file : assets->scanExtension(extension)) {
+@@ -698,10 +711,11 @@ void ItemDatabase::scanRecipes() {
+   auto assets = Root::singleton().assets();
+ 
+   auto& files = assets->scanExtension("recipe");
+-  assets->queueJsons(files);
++  assets->queueScanJsons(files);
+   for (auto& file : files) {
+     try {
+-      m_recipes.add(parseRecipe(assets->json(file)));
++      scanCheckpoint();
++      m_recipes.add(parseRecipe(assets->scanJson(file)));
+     } catch (std::exception const& e) {
+       Logger::error("Could not load recipe {}: {}", file, outputException(e, false));
+     }
+@@ -712,6 +726,7 @@ void ItemDatabase::addBlueprints() {
+   auto assets = Root::singleton().assets();
+ 
+   for (auto const& recipe : m_recipes) {
++    scanCheckpoint();
+     auto baseDesc = recipe.output;
+     auto baseItem = itemShared(baseDesc);
+ 
+diff --git a/source/game/StarItemDatabase.hpp b/source/game/StarItemDatabase.hpp
+index a3f7e53..5c9f9bd 100644
+--- a/source/game/StarItemDatabase.hpp
++++ b/source/game/StarItemDatabase.hpp
+@@ -172,6 +172,10 @@ private:
+   void addObjectDropItem(String const& objectPath, Json const& objectConfig);
+ 
+   void scanItems();
++  // Called once per item built while scanning recipes/blueprints. In low memory
++  // scan mode, every so often drops the items and asset JSON built so far, so
++  // that building every craftable item at startup does not keep them all alive.
++  void scanCheckpoint();
+   void addObjectItems();
+   void scanRecipes();
+   void addBlueprints();
+@@ -188,6 +192,7 @@ private:
+ 
+   mutable Mutex m_cacheMutex;
+   mutable HashTtlCache<ItemCacheEntry, ItemPtr> m_itemCache;
++  size_t m_scanCounter = 0;
+ };
+ 
+ template <typename ItemT>
+diff --git a/source/game/StarLiquidsDatabase.cpp b/source/game/StarLiquidsDatabase.cpp
+index 0ef03ae..5c8af5a 100644
+--- a/source/game/StarLiquidsDatabase.cpp
++++ b/source/game/StarLiquidsDatabase.cpp
+@@ -33,11 +33,11 @@ LiquidsDatabase::LiquidsDatabase() {
+   m_liquidNames["empty"] = EmptyLiquidId;
+ 
+   auto& liquids = assets->scanExtension("liquid");
+-  assets->queueJsons(liquids);
++  assets->queueScanJsons(liquids);
+ 
+   for (auto& file : liquids) {
+     try {
+-      auto liquidConfig = assets->json(file);
++      auto liquidConfig = assets->scanJson(file);
+ 
+       unsigned id = liquidConfig.getUInt("liquidId");
+       if (id != (LiquidId)id)
+diff --git a/source/game/StarMaterialDatabase.cpp b/source/game/StarMaterialDatabase.cpp
+index f118811..5432349 100644
+--- a/source/game/StarMaterialDatabase.cpp
++++ b/source/game/StarMaterialDatabase.cpp
+@@ -57,12 +57,12 @@ MaterialDatabase::MaterialDatabase() {
+   auto& materials = assets->scanExtension("material");
+   auto& mods = assets->scanExtension("matmod");
+ 
+-  assets->queueJsons(materials);
+-  assets->queueJsons(mods);
++  assets->queueScanJsons(materials);
++  assets->queueScanJsons(mods);
+ 
+   for (auto& file : materials) {
+     try {
+-      auto matConfig = assets->json(file);
++      auto matConfig = assets->scanJson(file);
+ 
+       MaterialInfo material;
+ 
+@@ -142,7 +142,7 @@ MaterialDatabase::MaterialDatabase() {
+ 
+   for (auto& file : mods) {
+     try {
+-      auto modConfig = assets->json(file);
++      auto modConfig = assets->scanJson(file);
+ 
+       ModInfo mod;
+ 
+diff --git a/source/game/StarMonsterDatabase.cpp b/source/game/StarMonsterDatabase.cpp
+index 17b3b7d..ee49e90 100644
+--- a/source/game/StarMonsterDatabase.cpp
++++ b/source/game/StarMonsterDatabase.cpp
+@@ -19,51 +19,20 @@ MonsterDatabase::MonsterDatabase() : m_rebuilder(make_shared<Rebuilder>("monster
+   auto& monsterSkills = assets->scanExtension("monsterskill");
+   auto& monsterColors = assets->scanExtension("monstercolors");
+ 
+-  assets->queueJsons(monsterTypes);
+-  assets->queueJsons(monsterParts);
+-  assets->queueJsons(monsterSkills);
+-  assets->queueJsons(monsterColors);
++  assets->queueScanJsons(monsterTypes);
++  assets->queueScanJsons(monsterParts);
++  assets->queueScanJsons(monsterSkills);
++  assets->queueScanJsons(monsterColors);
+ 
+   for (auto const& file : monsterTypes) {
+     try {
+-      auto config = assets->json(file);
++      auto config = assets->scanJson(file);
+       String typeName = config.getString("type");
+ 
+-      if (m_monsterTypes.contains(typeName))
++      if (m_monsterTypePaths.contains(typeName))
+         throw MonsterException(strf("Repeat monster type name '{}'", typeName));
+ 
+-      MonsterType& monsterType = m_monsterTypes[typeName];
+-
+-      monsterType.typeName = typeName;
+-      monsterType.shortDescription = config.optString("shortdescription");
+-      monsterType.description = config.optString("description");
+-
+-      monsterType.categories = jsonToStringList(config.get("categories"));
+-      monsterType.partTypes = jsonToStringList(config.get("parts"));
+-
+-      monsterType.animationConfigPath = AssetPath::relativeTo(file, config.getString("animation"));
+-      monsterType.colors = config.getString("colors", "default");
+-
+-      monsterType.reversed = config.getBool("reversed", false);
+-
+-      if (config.contains("dropPools"))
+-        monsterType.dropPools = config.getArray("dropPools");
+-
+-      monsterType.baseParameters = config.get("baseParameters", {});
+-
+-      // for updated monsters, use the partParameterDescription from the
+-      // .partparams file
+-      if (config.contains("partParameters")) {
+-        Json partParameterSource = assets->json(AssetPath::relativeTo(file, config.getString("partParameters")));
+-        monsterType.partParameterDescription = partParameterSource.getObject("partParameterDescription");
+-        monsterType.partParameterOverrides = partParameterSource.getObject("partParameters");
+-      } else {
+-        // outdated monsters still have partParameterDescription defined
+-        // directly in the
+-        // .monstertype file
+-        monsterType.partParameterDescription = config.getObject("partParameterDescription", {});
+-      }
+-
++      m_monsterTypePaths[typeName] = file;
+     } catch (StarException const& e) {
+       throw MonsterException(strf("Error loading monster type '{}'", file), e);
+     }
+@@ -71,24 +40,18 @@ MonsterDatabase::MonsterDatabase() : m_rebuilder(make_shared<Rebuilder>("monster
+ 
+   for (auto const& file : monsterParts) {
+     try {
+-      auto config = assets->json(file);
++      auto config = assets->scanJson(file);
+       if (config.isNull())
+         continue;
+ 
+-      MonsterPart part;
+-      part.name = config.getString("name");
+-      part.category = config.getString("category");
+-      part.type = config.getString("type");
+-      part.path = AssetPath::directory(file);
+-      part.frames = config.getObject("frames");
+-      part.partParameters = config.get("parameters", JsonObject());
+-
+-      auto& partMap = m_partDirectory[part.category][part.type];
++      String name = config.getString("name");
++      String category = config.getString("category");
++      auto& partMap = m_partDirectory[category][config.getString("type")];
+ 
+-      if (partMap.contains(part.name))
+-        throw MonsterException(strf("Repeat monster part name '{}' for category '{}'", part.name, part.category));
++      if (partMap.contains(name))
++        throw MonsterException(strf("Repeat monster part name '{}' for category '{}'", name, category));
+       else
+-        partMap[part.name] = part;
++        partMap[name] = file;
+     } catch (StarException const& e) {
+       throw MonsterException(strf("Error loading monster part '{}'", file), e);
+     }
+@@ -96,7 +59,7 @@ MonsterDatabase::MonsterDatabase() : m_rebuilder(make_shared<Rebuilder>("monster
+ 
+   for (auto const& file : monsterSkills) {
+     try {
+-      auto config = assets->json(file);
++      auto config = assets->scanJson(file);
+       if (config.isNull())
+         continue;
+ 
+@@ -120,7 +83,7 @@ MonsterDatabase::MonsterDatabase() : m_rebuilder(make_shared<Rebuilder>("monster
+ 
+   for (auto const& file : monsterColors) {
+     try {
+-      auto config = assets->json(file);
++      auto config = assets->scanJson(file);
+       if (config.isNull())
+         continue;
+ 
+@@ -143,12 +106,18 @@ MonsterDatabase::MonsterDatabase() : m_rebuilder(make_shared<Rebuilder>("monster
+ }
+ 
+ void MonsterDatabase::cleanup() {
+-  MutexLocker locker(m_cacheMutex);
+-  m_monsterCache.cleanup();
++  {
++    MutexLocker locker(m_cacheMutex);
++    m_monsterCache.cleanup();
++  }
++  MutexLocker locker(m_typeCacheMutex);
++  m_monsterTypeCache.cleanup([](String const&, MonsterTypeConstPtr const& type) {
++      return !type.unique();
++    });
+ }
+ 
+ StringList MonsterDatabase::monsterTypes() const {
+-  return m_monsterTypes.keys();
++  return m_monsterTypePaths.keys();
+ }
+ 
+ MonsterVariant MonsterDatabase::randomMonster(String const& typeName, Json const& uniqueParameters) const {
+@@ -284,7 +253,7 @@ ColorReplaceMap MonsterDatabase::colorSwap(String const& setName, uint64_t seed)
+ }
+ 
+ Json MonsterDatabase::monsterConfig(String const& typeName) const {
+-  return m_monsterTypes.get(typeName).toJson();
++  return monsterType(typeName)->toJson();
+ }
+ 
+ Json MonsterDatabase::mergePartParameters(Json const& partParameterDescription, JsonArray const& parameters) {
+@@ -411,7 +380,8 @@ void MonsterDatabase::readCommonParameters(MonsterVariant& variant) {
+ MonsterVariant MonsterDatabase::produceMonster(String const& typeName, uint64_t seed, Json const& uniqueParameters) const {
+   RandomSource rand = RandomSource(seed);
+ 
+-  auto const& monsterType = m_monsterTypes.get(typeName);
++  auto monsterTypePtr = monsterType(typeName);
++  auto const& monsterType = *monsterTypePtr;
+ 
+   MonsterVariant monsterVariant;
+   monsterVariant.type = typeName;
+@@ -428,12 +398,12 @@ MonsterVariant MonsterDatabase::produceMonster(String const& typeName, uint64_t
+   auto categoryName = rand.randFrom(monsterType.categories);
+ 
+   for (auto const& partTypeName : monsterType.partTypes) {
+-    auto randPart = rand.randFrom(m_partDirectory.get(categoryName).get(partTypeName)).second;
++    auto const& parts = m_partDirectory.get(categoryName).get(partTypeName);
++    // Always consume the random pick, even when the part is preselected, so
++    // that the rest of the variant does not depend on selectedParts.
++    String randPart = rand.randFrom(parts).second;
+     auto selectedPart = uniqueParameters.get("selectedParts", JsonObject()).optString(partTypeName);
+-    if (selectedPart)
+-      monsterParts.append(m_partDirectory.get(categoryName).get(partTypeName).get(*selectedPart));
+-    else
+-      monsterParts.append(randPart);
++    monsterParts.append(readMonsterPart(selectedPart ? parts.get(*selectedPart) : randPart));
+   }
+ 
+   for (auto const& partConfig : monsterParts) {
+@@ -526,6 +496,74 @@ pair<Json, Json> MonsterDatabase::chooseSkills(
+   }
+ }
+ 
++MonsterDatabase::MonsterType MonsterDatabase::readMonsterType(String const& file) {
++  auto assets = Root::singleton().assets();
++  try {
++    auto config = assets->json(file);
++
++    MonsterType monsterType;
++    monsterType.typeName = config.getString("type");
++    monsterType.shortDescription = config.optString("shortdescription");
++    monsterType.description = config.optString("description");
++
++    monsterType.categories = jsonToStringList(config.get("categories"));
++    monsterType.partTypes = jsonToStringList(config.get("parts"));
++
++    monsterType.animationConfigPath = AssetPath::relativeTo(file, config.getString("animation"));
++    monsterType.colors = config.getString("colors", "default");
++
++    monsterType.reversed = config.getBool("reversed", false);
++
++    if (config.contains("dropPools"))
++      monsterType.dropPools = config.getArray("dropPools");
++
++    monsterType.baseParameters = config.get("baseParameters", {});
++
++    // for updated monsters, use the partParameterDescription from the
++    // .partparams file
++    if (config.contains("partParameters")) {
++      Json partParameterSource = assets->json(AssetPath::relativeTo(file, config.getString("partParameters")));
++      monsterType.partParameterDescription = partParameterSource.getObject("partParameterDescription");
++      monsterType.partParameterOverrides = partParameterSource.getObject("partParameters");
++    } else {
++      // outdated monsters still have partParameterDescription defined
++      // directly in the
++      // .monstertype file
++      monsterType.partParameterDescription = config.getObject("partParameterDescription", {});
++    }
++
++    return monsterType;
++  } catch (StarException const& e) {
++    throw MonsterException(strf("Error loading monster type '{}'", file), e);
++  }
++}
++
++MonsterDatabase::MonsterPart MonsterDatabase::readMonsterPart(String const& file) {
++  try {
++    auto config = Root::singleton().assets()->json(file);
++
++    MonsterPart part;
++    part.name = config.getString("name");
++    part.category = config.getString("category");
++    part.type = config.getString("type");
++    part.path = AssetPath::directory(file);
++    part.frames = config.getObject("frames");
++    part.partParameters = config.get("parameters", JsonObject());
++    return part;
++  } catch (StarException const& e) {
++    throw MonsterException(strf("Error loading monster part '{}'", file), e);
++  }
++}
++
++MonsterDatabase::MonsterTypeConstPtr MonsterDatabase::monsterType(String const& typeName) const {
++  MutexLocker locker(m_typeCacheMutex);
++  return m_monsterTypeCache.get(typeName, [this](String const& typeName) -> MonsterTypeConstPtr {
++      if (auto path = m_monsterTypePaths.ptr(typeName))
++        return make_shared<MonsterType const>(readMonsterType(*path));
++      throw MonsterException(strf("No such monster type '{}'", typeName));
++    });
++}
++
+ Json MonsterDatabase::MonsterType::toJson() const {
+   return JsonObject{
+     {"type", typeName},
+diff --git a/source/game/StarMonsterDatabase.hpp b/source/game/StarMonsterDatabase.hpp
+index a5d9742..22502cc 100644
+--- a/source/game/StarMonsterDatabase.hpp
++++ b/source/game/StarMonsterDatabase.hpp
+@@ -179,9 +179,17 @@ private:
+   // Reads common parameters out of parameters map
+   static void readCommonParameters(MonsterVariant& monsterVariant);
+ 
+-  // Maps category name -> part type -> part name -> MonsterPart.  part name ->
+-  // MonsterPart needs to be be in a predictable order.
+-  typedef StringMap<StringMap<Map<String, MonsterPart>>> PartDirectory;
++  // Maps category name -> part type -> part name -> .monsterpart asset path.
++  // part name -> path needs to be be in a predictable order. Parts are read
++  // through Assets (TTL cached) when a monster is produced.
++  typedef StringMap<StringMap<Map<String, String>>> PartDirectory;
++
++  typedef shared_ptr<MonsterType const> MonsterTypeConstPtr;
++
++  static MonsterType readMonsterType(String const& path);
++  static MonsterPart readMonsterPart(String const& path);
++  // Throws MonsterException for unknown types.
++  MonsterTypeConstPtr monsterType(String const& typeName) const;
+ 
+   MonsterVariant produceMonster(String const& typeName, uint64_t seed, Json const& uniqueParameters) const;
+ 
+@@ -190,7 +198,12 @@ private:
+   // merges animation configs from skills together.
+   pair<Json, Json> chooseSkills(Json const& parameters, Json const& animatorConfig, RandomSource& rand) const;
+ 
+-  StringMap<MonsterType> m_monsterTypes;
++  // Only type name -> .monstertype path is kept permanently; parsed types are
++  // cached while in use rather than every monster type of the game staying
++  // in memory.
++  StringMap<String> m_monsterTypePaths;
++  mutable Mutex m_typeCacheMutex;
++  mutable HashTtlCache<String, MonsterTypeConstPtr> m_monsterTypeCache;
+   PartDirectory m_partDirectory;
+   StringMap<MonsterSkill> m_skills;
+   StringMap<List<ColorReplaceMap>> m_colorSwaps;
+diff --git a/source/game/StarNameGenerator.cpp b/source/game/StarNameGenerator.cpp
+index aeb9b9d..74db2e7 100644
+--- a/source/game/StarNameGenerator.cpp
++++ b/source/game/StarNameGenerator.cpp
+@@ -8,10 +8,10 @@ namespace Star {
+ PatternedNameGenerator::PatternedNameGenerator() {
+   auto assets = Root::singleton().assets();
+   auto &files = assets->scanExtension("namesource");
+-  assets->queueJsons(files);
++  assets->queueScanJsons(files);
+   for (auto& file : files) {
+     try {
+-      auto sourceConfig = assets->json(file);
++      auto sourceConfig = assets->scanJson(file);
+ 
+       if (m_markovSources.contains(sourceConfig.getString("name")))
+         throw NameGeneratorException::format("Duplicate name source '{}', config file '{}'", sourceConfig.getString("name"), file);
+diff --git a/source/game/StarNpcDatabase.cpp b/source/game/StarNpcDatabase.cpp
+index f5c3bf1..1782e60 100644
+--- a/source/game/StarNpcDatabase.cpp
++++ b/source/game/StarNpcDatabase.cpp
+@@ -21,16 +21,16 @@ NpcDatabase::NpcDatabase() : m_rebuilder(make_shared<Rebuilder>("npc")) {
+   auto assets = Root::singleton().assets();
+ 
+   auto& files = assets->scanExtension("npctype");
+-  assets->queueJsons(files);
++  assets->queueScanJsons(files);
+   for (auto& file : files) {
+     try {
+-      auto config = assets->json(file);
++      auto config = assets->scanJson(file);
+       String typeName = config.getString("type");
+ 
+-      if (m_npcTypes.contains(typeName))
++      if (m_npcTypePaths.contains(typeName))
+         throw NpcException(strf("Repeat npc type name '{}'", typeName));
+ 
+-      m_npcTypes[typeName] = config;
++      m_npcTypePaths[typeName] = file;
+ 
+     } catch (StarException const& e) {
+       throw NpcException(strf("Error loading npc type '{}'", file), e);
+@@ -413,7 +413,10 @@ List<Drawable> NpcDatabase::npcPortrait(NpcVariant const& npcVariant, PortraitMo
+ }
+ 
+ Json NpcDatabase::buildConfig(String const& typeName, Json const& overrides) const {
+-  auto const& baseConfig = m_npcTypes.get(typeName);
++  auto path = m_npcTypePaths.ptr(typeName);
++  if (!path)
++    throw NpcException(strf("No such npc type '{}'", typeName));
++  Json baseConfig = Root::singleton().assets()->json(*path);
+   auto config = mergeConfigValues(baseConfig, overrides);
+ 
+   String baseTypeName = baseConfig.getString("baseType", "");
+diff --git a/source/game/StarNpcDatabase.hpp b/source/game/StarNpcDatabase.hpp
+index 2be24d5..1dc32ae 100644
+--- a/source/game/StarNpcDatabase.hpp
++++ b/source/game/StarNpcDatabase.hpp
+@@ -84,7 +84,10 @@ private:
+ 
+   RebuilderPtr m_rebuilder;
+ 
+-  StringMap<Json> m_npcTypes;
++  // Type name -> .npctype asset path. The configs themselves are fetched
++  // through Assets (TTL cached) when an NPC is built, rather than all being
++  // kept in memory for the lifetime of the database.
++  StringMap<String> m_npcTypePaths;
+ };
+ 
+ }
+diff --git a/source/game/StarParticleDatabase.cpp b/source/game/StarParticleDatabase.cpp
+index 3d0d6a6..78a9255 100644
+--- a/source/game/StarParticleDatabase.cpp
++++ b/source/game/StarParticleDatabase.cpp
+@@ -24,9 +24,9 @@ Particle ParticleConfig::instance() {
+ ParticleDatabase::ParticleDatabase() {
+   auto assets = Root::singleton().assets();
+   auto& files = assets->scanExtension("particle");
+-  assets->queueJsons(files);
++  assets->queueScanJsons(files);
+   for (auto& file : files) {
+-    auto particleConfig = make_shared<ParticleConfig>(assets->json(file));
++    auto particleConfig = make_shared<ParticleConfig>(assets->scanJson(file));
+     if (m_configs.contains(particleConfig->kind()))
+       throw StarException(strf("Duplicate particle asset kind Name {}. configfile {}", particleConfig->kind(), file));
+     m_configs[particleConfig->kind()] = particleConfig;
+diff --git a/source/game/StarPlantDatabase.cpp b/source/game/StarPlantDatabase.cpp
+index 8cf26cc..0f85e74 100644
+--- a/source/game/StarPlantDatabase.cpp
++++ b/source/game/StarPlantDatabase.cpp
+@@ -109,29 +109,29 @@ PlantDatabase::PlantDatabase() {
+   auto& grasses = assets->scanExtension("grass");
+   auto& bushes = assets->scanExtension("bush");
+ 
+-  assets->queueJsons(stems);
+-  assets->queueJsons(foliages);
+-  assets->queueJsons(grasses);
+-  assets->queueJsons(bushes);
++  assets->queueScanJsons(stems);
++  assets->queueScanJsons(foliages);
++  assets->queueScanJsons(grasses);
++  assets->queueScanJsons(bushes);
+ 
+   try {
+     for (auto& file : stems) {
+-      auto config = assets->json(file);
++      auto config = assets->scanJson(file);
+       m_treeStemConfigs.insert(config.getString("name"), Config{AssetPath::directory(file), config.toObject()});
+     }
+ 
+     for (auto& file : foliages) {
+-      auto config = assets->json(file);
++      auto config = assets->scanJson(file);
+       m_treeFoliageConfigs.insert(config.getString("name"), Config{AssetPath::directory(file), config.toObject()});
+     }
+ 
+     for (auto& file : grasses) {
+-      auto config = assets->json(file);
++      auto config = assets->scanJson(file);
+       m_grassConfigs.insert(config.getString("name"), Config{AssetPath::directory(file), config.toObject()});
+     }
+ 
+     for (auto& file : bushes) {
+-      auto config = assets->json(file);
++      auto config = assets->scanJson(file);
+       m_bushConfigs.insert(config.getString("name"), Config{AssetPath::directory(file), config.toObject()});
+     }
+   } catch (StarException const& e) {
+diff --git a/source/game/StarProjectileDatabase.cpp b/source/game/StarProjectileDatabase.cpp
+index bb7fbc7..8621f6c 100644
+--- a/source/game/StarProjectileDatabase.cpp
++++ b/source/game/StarProjectileDatabase.cpp
+@@ -10,59 +10,65 @@ ProjectileDatabase::ProjectileDatabase() {
+   auto assets = Root::singleton().assets();
+ 
+   auto& files = assets->scanExtension("projectile");
+-  assets->queueJsons(files);
++  assets->queueScanJsons(files);
+   for (auto& file : files) {
+     try {
+-      auto projectileConfig = readConfig(file);
+-      if (m_configs.contains(projectileConfig->typeName))
+-        Logger::error("Duplicate projectile asset typeName {}. configfile {}", projectileConfig->typeName, file);
++      String typeName = assets->scanJson(file).getString("projectileName");
++      if (m_paths.contains(typeName))
++        Logger::error("Duplicate projectile asset typeName {}. configfile {}", typeName, file);
+       else
+-        m_configs[projectileConfig->typeName] = projectileConfig;
++        m_paths[typeName] = file;
+     } catch (std::exception const& e) {
+       Logger::error("Could not read projectile '{}', error: {}", file, outputException(e, false));
+     }
+   }
+ }
+ 
++void ProjectileDatabase::cleanup() {
++  MutexLocker locker(m_cacheMutex);
++  m_configCache.cleanup([](String const&, ProjectileConfigPtr const& config) {
++      return !config.unique();
++    });
++}
++
+ StringList ProjectileDatabase::allProjectileTypes() const {
+-  return m_configs.keys();
++  return m_paths.keys();
+ }
+ 
+ bool ProjectileDatabase::isProjectile(String const& projectileName) const {
+-  return m_configs.contains(projectileName);
++  return m_paths.contains(projectileName);
+ }
+ 
+ Json ProjectileDatabase::projectileConfig(String const& type) const {
+-  if (!m_configs.contains(type))
+-    throw ProjectileDatabaseException(strf("Unknown projectile with typeName {}.", type));
+-  return m_configs.get(type)->config;
++  return getConfig(type)->config;
+ }
+ 
+ ProjectilePtr ProjectileDatabase::createProjectile(String const& type, Json const& parameters) const {
+-  if (!m_configs.contains(type))
+-    throw ProjectileDatabaseException(strf("Unknown projectile with typeName {}.", type));
+-  return make_shared<Projectile>(m_configs.get(type), parameters);
++  return make_shared<Projectile>(getConfig(type), parameters);
+ }
+ 
+ String ProjectileDatabase::damageKindImage(String const& type) const {
+-  if (!m_configs.contains(type))
+-    throw ProjectileDatabaseException(strf("Unknown projectile with typeName {}.", type));
+-  auto& config = m_configs.get(type);
+-  return config->damageKindImage;
++  return getConfig(type)->damageKindImage;
+ }
+ 
+ float ProjectileDatabase::gravityMultiplier(String const& type) const {
+-  if (!m_configs.contains(type))
+-    throw ProjectileDatabaseException(strf("Unknown projectile with typeName {}.", type));
+-  auto& config = m_configs.get(type);
+-  return config->movementSettings.getFloat("gravityMultiplier", 1);
++  return getConfig(type)->movementSettings.getFloat("gravityMultiplier", 1);
+ }
+ 
+ ProjectilePtr ProjectileDatabase::netLoadProjectile(ByteArray const& netStore, NetCompatibilityRules rules) const {
+   DataStreamBuffer ds(netStore);
+   ds.setStreamCompatibilityVersion(rules);
+   String typeName = ds.read<String>();
+-  return make_shared<Projectile>(m_configs.get(typeName), ds, rules);
++  return make_shared<Projectile>(getConfig(typeName), ds, rules);
++}
++
++ProjectileConfigPtr ProjectileDatabase::getConfig(String const& type) const {
++  MutexLocker locker(m_cacheMutex);
++  return m_configCache.get(type, [this](String const& type) -> ProjectileConfigPtr {
++      if (auto path = m_paths.maybe(type))
++        return readConfig(*path);
++      throw ProjectileDatabaseException(strf("Unknown projectile with typeName {}.", type));
++    });
+ }
+ 
+ ProjectileConfigPtr ProjectileDatabase::readConfig(String const& path) {
+diff --git a/source/game/StarProjectileDatabase.hpp b/source/game/StarProjectileDatabase.hpp
+index dbd7299..70f42bf 100644
+--- a/source/game/StarProjectileDatabase.hpp
++++ b/source/game/StarProjectileDatabase.hpp
+@@ -4,6 +4,7 @@
+ #include "StarThread.hpp"
+ #include "StarEntityRenderingTypes.hpp"
+ #include "StarProjectile.hpp"
++#include "StarTtlCache.hpp"
+ 
+ namespace Star {
+ 
+@@ -102,6 +103,9 @@ class ProjectileDatabase {
+ public:
+   ProjectileDatabase();
+ 
++  // Drops cached configs that no live projectile uses any more.
++  void cleanup();
++
+   StringList allProjectileTypes() const;
+   bool isProjectile(String const& typeName) const;
+ 
+@@ -114,9 +118,16 @@ public:
+   ProjectilePtr netLoadProjectile(ByteArray const& netStore, NetCompatibilityRules rules = {}) const;
+ 
+ private:
+-  ProjectileConfigPtr readConfig(String const& path);
+-
+-  StringMap<ProjectileConfigPtr> m_configs;
++  static ProjectileConfigPtr readConfig(String const& path);
++  // Throws ProjectileDatabaseException for unknown types.
++  ProjectileConfigPtr getConfig(String const& type) const;
++
++  // Only the type name -> asset path index is kept permanently. Configs are
++  // parsed on first use and cached while in use (like ObjectDatabase), instead
++  // of keeping every projectile config of the game in memory.
++  StringMap<String> m_paths;
++  mutable Mutex m_cacheMutex;
++  mutable HashTtlCache<String, ProjectileConfigPtr> m_configCache;
+ };
+ 
+ }
+diff --git a/source/game/StarQuestTemplateDatabase.cpp b/source/game/StarQuestTemplateDatabase.cpp
+index ff58ac2..05d24b2 100644
+--- a/source/game/StarQuestTemplateDatabase.cpp
++++ b/source/game/StarQuestTemplateDatabase.cpp
+@@ -61,24 +61,45 @@ QuestTemplate::QuestTemplate(Json const& config) {
+ QuestTemplateDatabase::QuestTemplateDatabase() {
+   auto assets = Root::singleton().assets();
+   auto& files = assets->scanExtension("questtemplate");
+-  assets->queueJsons(files);
++  assets->queueScanJsons(files);
+   for (auto& qt : files) {
+-    auto questTemplate = make_shared<QuestTemplate>(assets->json(qt));
+-    if (!m_templates.insert(questTemplate->templateId, questTemplate).second)
+-      throw StarException(strf("Duplicate quest template '{}'", questTemplate->templateId));
++    String templateId = assets->scanJson(qt).getString("id");
++    if (!m_paths.insert(templateId, qt).second)
++      throw StarException(strf("Duplicate quest template '{}'", templateId));
+   }
+ }
+ 
++void QuestTemplateDatabase::cleanup() {
++  MutexLocker locker(m_cacheMutex);
++  m_templateCache.cleanup([](String const&, QuestTemplatePtr const& questTemplate) {
++      return !questTemplate.unique();
++    });
++}
++
+ List<String> QuestTemplateDatabase::allQuestTemplateIds() const {
+-  return m_templates.keys();
++  return m_paths.keys();
+ }
+ 
+ QuestTemplatePtr QuestTemplateDatabase::questTemplate(String const& templateId) const {
+-  if (!m_templates.contains(templateId)) {
++  auto path = m_paths.ptr(templateId);
++  if (!path) {
+     Logger::error("No quest template found for id '{}'", templateId);
+     return {};
+   }
+-  return m_templates.get(templateId);
++
++  MutexLocker locker(m_cacheMutex);
++  if (auto questTemplate = m_templateCache.ptr(templateId))
++    return *questTemplate;
++
++  QuestTemplatePtr questTemplate;
++  try {
++    questTemplate = make_shared<QuestTemplate>(Root::singleton().assets()->json(*path));
++  } catch (std::exception const& e) {
++    Logger::error("Could not load quest template '{}' from '{}': {}", templateId, *path, outputException(e, false));
++    return {};
++  }
++  m_templateCache.set(templateId, questTemplate);
++  return questTemplate;
+ }
+ 
+ }
+diff --git a/source/game/StarQuestTemplateDatabase.hpp b/source/game/StarQuestTemplateDatabase.hpp
+index 3af67da..fa22606 100644
+--- a/source/game/StarQuestTemplateDatabase.hpp
++++ b/source/game/StarQuestTemplateDatabase.hpp
+@@ -4,6 +4,7 @@
+ #include "StarThread.hpp"
+ #include "StarVector.hpp"
+ #include "StarStrongTypedef.hpp"
++#include "StarTtlCache.hpp"
+ 
+ namespace Star {
+ 
+@@ -67,6 +68,9 @@ class QuestTemplateDatabase {
+ public:
+   QuestTemplateDatabase();
+ 
++  // Drops parsed templates that nothing uses any more.
++  void cleanup();
++
+   // Return a list of all known template id values
+   List<String> allQuestTemplateIds() const;
+ 
+@@ -74,7 +78,11 @@ public:
+   QuestTemplatePtr questTemplate(String const& templateId) const;
+ 
+ private:
+-  StringMap<QuestTemplatePtr> m_templates;
++  // Template id -> .questtemplate asset path. Templates are parsed on first
++  // use and cached while in use, rather than all being kept in memory.
++  StringMap<String> m_paths;
++  mutable Mutex m_cacheMutex;
++  mutable HashTtlCache<String, QuestTemplatePtr> m_templateCache;
+ };
+ 
+ }
+diff --git a/source/game/StarRadioMessageDatabase.cpp b/source/game/StarRadioMessageDatabase.cpp
+index d50d93a..0116931 100644
+--- a/source/game/StarRadioMessageDatabase.cpp
++++ b/source/game/StarRadioMessageDatabase.cpp
+@@ -16,7 +16,7 @@ RadioMessageDatabase::RadioMessageDatabase() {
+   auto& files = assets->scanExtension("radiomessages");
+   for (auto& file : files) {
+     try {
+-      Json messages = assets->json(file);
++      Json messages = assets->scanJson(file);
+       for (auto pair : messages.iterateObject()) {
+         if (m_radioMessages.contains(pair.first))
+           throw RadioMessageDatabaseException(strf("Duplicate radiomessage {} in file {}", pair.first, file));
+diff --git a/source/game/StarRoot.cpp b/source/game/StarRoot.cpp
+index a225be1..6f43111 100644
+--- a/source/game/StarRoot.cpp
++++ b/source/game/StarRoot.cpp
+@@ -124,6 +124,27 @@ Root::Root(Settings settings) : RootBase() {
+             monsterDb->cleanup();
+           }
+         }
++        {
++          MutexLocker locker(m_projectileDatabaseMutex);
++          if (ProjectileDatabasePtr projectileDb = m_projectileDatabase) {
++            locker.unlock();
++            projectileDb->cleanup();
++          }
++        }
++        {
++          MutexLocker locker(m_behaviorDatabaseMutex);
++          if (BehaviorDatabasePtr behaviorDb = m_behaviorDatabase) {
++            locker.unlock();
++            behaviorDb->cleanup();
++          }
++        }
++        {
++          MutexLocker locker(m_questTemplateDatabaseMutex);
++          if (QuestTemplateDatabasePtr questTemplateDb = m_questTemplateDatabase) {
++            locker.unlock();
++            questTemplateDb->cleanup();
++          }
++        }
+         {
+           MutexLocker locker(m_assetsMutex);
+           if (AssetsPtr assets = m_assets) {
+diff --git a/source/game/StarSpawnTypeDatabase.cpp b/source/game/StarSpawnTypeDatabase.cpp
+index 542ddec..a51b1bf 100644
+--- a/source/game/StarSpawnTypeDatabase.cpp
++++ b/source/game/StarSpawnTypeDatabase.cpp
+@@ -114,11 +114,11 @@ SpawnProfile constructSpawnProfile(Json const& config, uint64_t seed) {
+ SpawnTypeDatabase::SpawnTypeDatabase() {
+   auto assets = Root::singleton().assets();
+   auto& files = assets->scanExtension("spawntypes");
+-  assets->queueJsons(files);
++  assets->queueScanJsons(files);
+   uint64_t seedMix = 0;
+   for (auto const& file : files) {
+     try {
+-      auto spawnTypes = assets->json(file);
++      auto spawnTypes = assets->scanJson(file);
+ 
+       for (auto const& entry : spawnTypes.iterateArray()) {
+         auto spawnType = spawnTypeFromJson(entry);
+diff --git a/source/game/StarSpeciesDatabase.cpp b/source/game/StarSpeciesDatabase.cpp
+index d307902..b0dde1a 100644
+--- a/source/game/StarSpeciesDatabase.cpp
++++ b/source/game/StarSpeciesDatabase.cpp
+@@ -31,9 +31,9 @@ SpeciesDatabase::SpeciesDatabase() : m_luaRoot(make_shared<LuaRoot>()) {
+   auto assets = Root::singleton().assets();
+ 
+   auto& files = assets->scanExtension("species");
+-  assets->queueJsons(files);
++  assets->queueScanJsons(files);
+   for (auto& file : files) {
+-    auto speciesDefinition = make_shared<SpeciesDefinition>(assets->json(file));
++    auto speciesDefinition = make_shared<SpeciesDefinition>(assets->scanJson(file));
+     if (m_species.contains(speciesDefinition->kind()))
+       throw StarException(strf("Duplicate species asset with kind {}. configfile {}", speciesDefinition->kind(), file));
+     auto k = speciesDefinition->kind().toLower();
+diff --git a/source/game/StarStagehandDatabase.cpp b/source/game/StarStagehandDatabase.cpp
+index f624e70..b0df58b 100644
+--- a/source/game/StarStagehandDatabase.cpp
++++ b/source/game/StarStagehandDatabase.cpp
+@@ -9,17 +9,17 @@ namespace Star {
+ StagehandDatabase::StagehandDatabase() {
+   auto assets = Root::singleton().assets();
+   auto& files = assets->scanExtension("stagehand");
+-  assets->queueJsons(files);
++  assets->queueScanJsons(files);
+   for (auto& file : files) {
+     try {
+-      auto config = assets->json(file);
++      auto config = assets->scanJson(file);
+ 
+       String typeName = config.getString("type");
+ 
+-      if (m_stagehandTypes.contains(typeName))
++      if (m_stagehandPaths.contains(typeName))
+         throw StagehandDatabaseException(strf("Repeat stagehand type name '{}'", typeName));
+ 
+-      m_stagehandTypes[typeName] = config;
++      m_stagehandPaths[typeName] = file;
+ 
+     } catch (StarException const& e) {
+       throw StagehandDatabaseException(strf("Error loading stagehand type '{}'", file), e);
+@@ -28,7 +28,10 @@ StagehandDatabase::StagehandDatabase() {
+ }
+ 
+ StagehandPtr StagehandDatabase::createStagehand(String const& stagehandType, Json const& extraConfig) const {
+-  auto finalConfig = jsonMerge(m_stagehandTypes.get(stagehandType), extraConfig);
++  auto path = m_stagehandPaths.ptr(stagehandType);
++  if (!path)
++    throw StagehandDatabaseException(strf("No such stagehand type '{}'", stagehandType));
++  auto finalConfig = jsonMerge(Root::singleton().assets()->json(*path), extraConfig);
+   return make_shared<Stagehand>(finalConfig);
+ }
+ 
+diff --git a/source/game/StarStagehandDatabase.hpp b/source/game/StarStagehandDatabase.hpp
+index 1bb2382..feeeb8a 100644
+--- a/source/game/StarStagehandDatabase.hpp
++++ b/source/game/StarStagehandDatabase.hpp
+@@ -17,7 +17,8 @@ public:
+   StagehandPtr createStagehand(String const& stagehandType, Json const& extraConfig = Json()) const;
+ 
+ private:
+-  StringMap<Json> m_stagehandTypes;
++  // Type name -> .stagehand asset path, configs are read through Assets.
++  StringMap<String> m_stagehandPaths;
+ };
+ 
+ }
+diff --git a/source/game/StarStatisticsDatabase.cpp b/source/game/StarStatisticsDatabase.cpp
+index 218bfcf..ee44bc0 100644
+--- a/source/game/StarStatisticsDatabase.cpp
++++ b/source/game/StarStatisticsDatabase.cpp
+@@ -7,13 +7,13 @@ StatisticsDatabase::StatisticsDatabase() : m_cacheMutex(), m_eventCache() {
+   auto assets = Root::singleton().assets();
+ 
+   auto& eventFiles = assets->scanExtension("event");
+-  assets->queueJsons(eventFiles);
++  assets->queueScanJsons(eventFiles);
+   auto& achievementFiles = assets->scanExtension("achievement");
+-  assets->queueJsons(achievementFiles);
++  assets->queueScanJsons(achievementFiles);
+ 
+   for (auto& file : eventFiles) {
+     try {
+-      String name = assets->json(file).getString("eventName");
++      String name = assets->scanJson(file).getString("eventName");
+       if (m_eventPaths.contains(name))
+         Logger::error("Event {} defined twice, second time from {}", name, file);
+       else
+@@ -25,7 +25,7 @@ StatisticsDatabase::StatisticsDatabase() : m_cacheMutex(), m_eventCache() {
+ 
+   for (auto& file : achievementFiles) {
+     try {
+-      Json achievement = assets->json(file);
++      Json achievement = assets->scanJson(file);
+       String name = achievement.getString("name");
+       if (m_achievementPaths.contains(name))
+         Logger::error("Achievement {} defined twice, second time from {}", name, file);
+diff --git a/source/game/StarStatusEffectDatabase.cpp b/source/game/StarStatusEffectDatabase.cpp
+index 7dcc29f..699a530 100644
+--- a/source/game/StarStatusEffectDatabase.cpp
++++ b/source/game/StarStatusEffectDatabase.cpp
+@@ -8,9 +8,9 @@ namespace Star {
+ StatusEffectDatabase::StatusEffectDatabase() {
+   auto assets = Root::singleton().assets();
+   auto& files = assets->scanExtension("statuseffect");
+-  assets->queueJsons(files);
++  assets->queueScanJsons(files);
+   for (auto& file : files) {
+-    auto uniqueEffect = parseUniqueEffect(assets->json(file), file);
++    auto uniqueEffect = parseUniqueEffect(assets->scanJson(file), file);
+ 
+     if (m_uniqueEffects.contains(uniqueEffect.name))
+       throw StatusEffectDatabaseException::format(
+diff --git a/source/game/StarStoredFunctions.cpp b/source/game/StarStoredFunctions.cpp
+index bbbd44b..cc40de8 100644
+--- a/source/game/StarStoredFunctions.cpp
++++ b/source/game/StarStoredFunctions.cpp
+@@ -125,12 +125,12 @@ FunctionDatabase::FunctionDatabase() {
+   auto& sndFunctions = assets->scanExtension("2functions");
+   auto& configFunctions = assets->scanExtension("configfunctions");
+ 
+-  assets->queueJsons(functions);
+-  assets->queueJsons(sndFunctions);
+-  assets->queueJsons(configFunctions);
++  assets->queueScanJsons(functions);
++  assets->queueScanJsons(sndFunctions);
++  assets->queueScanJsons(configFunctions);
+ 
+   for (auto& file : functions) {
+-    for (auto const& functionPair : assets->json(file).iterateObject()) {
++    for (auto const& functionPair : assets->scanJson(file).iterateObject()) {
+       if (m_functions.contains(functionPair.first))
+         throw StarException(strf("Named Function '{}' defined twice, second time from {}", functionPair.first, file));
+       m_functions[functionPair.first] = make_shared<StoredFunction>(parametricFunctionFromConfig(functionPair.second));
+@@ -138,7 +138,7 @@ FunctionDatabase::FunctionDatabase() {
+   }
+ 
+   for (auto& file : sndFunctions) {
+-    for (auto const& functionPair : assets->json(file).iterateObject()) {
++    for (auto const& functionPair : assets->scanJson(file).iterateObject()) {
+       if (m_functions2.contains(functionPair.first))
+         throw StarException(
+             strf("Named 2-ary Function '{}' defined twice, second time from {}", functionPair.first, file));
+@@ -147,7 +147,7 @@ FunctionDatabase::FunctionDatabase() {
+   }
+ 
+   for (auto& file : configFunctions) {
+-    for (auto const& tablePair : assets->json(file).iterateObject()) {
++    for (auto const& tablePair : assets->scanJson(file).iterateObject()) {
+       if (m_configFunctions.contains(tablePair.first))
+         throw StarException(
+             strf("Named config function '{}' defined twice, second time from {}", tablePair.first, file));
+diff --git a/source/game/StarTechDatabase.cpp b/source/game/StarTechDatabase.cpp
+index 0929ff9..3705581 100644
+--- a/source/game/StarTechDatabase.cpp
++++ b/source/game/StarTechDatabase.cpp
+@@ -14,9 +14,9 @@ EnumMap<TechType> const TechTypeNames{
+ TechDatabase::TechDatabase() {
+   auto assets = Root::singleton().assets();
+   auto& files = assets->scanExtension("tech");
+-  assets->queueJsons(files);
++  assets->queueScanJsons(files);
+   for (auto& file : files) {
+-    auto tech = parseTech(assets->json(file), file);
++    auto tech = parseTech(assets->scanJson(file), file);
+ 
+     if (m_tech.contains(tech.name))
+       throw TechDatabaseException::format("Duplicate tech named '{}', config file '{}'", tech.name, file);
+diff --git a/source/game/StarTenantDatabase.cpp b/source/game/StarTenantDatabase.cpp
+index 20a1a72..df9a47b 100644
+--- a/source/game/StarTenantDatabase.cpp
++++ b/source/game/StarTenantDatabase.cpp
+@@ -16,10 +16,10 @@ TenantDatabase::TenantDatabase() {
+   auto assets = Root::singleton().assets();
+ 
+   auto& files = assets->scanExtension("tenant");
+-  assets->queueJsons(files);
++  assets->queueScanJsons(files);
+   for (auto& file : files) {
+     try {
+-      String name = assets->json(file).getString("name");
++      String name = assets->scanJson(file).getString("name");
+       if (m_paths.contains(name))
+         Logger::error("Tenant {} defined twice, second time from {}", name, file);
+       else
+diff --git a/source/game/StarTerrainDatabase.cpp b/source/game/StarTerrainDatabase.cpp
+index c71adce..75289e0 100644
+--- a/source/game/StarTerrainDatabase.cpp
++++ b/source/game/StarTerrainDatabase.cpp
+@@ -60,9 +60,9 @@ TerrainDatabase::TerrainDatabase() {
+   // 'type' here is the extension of the file, and determines the selector type
+   auto scanFiles = [this, assets](String const& type) {
+     auto& files = assets->scanExtension(type);
+-    assets->queueJsons(files);
++    assets->queueScanJsons(files);
+     for (auto& path : files) {
+-      auto parameters = assets->json(path);
++      auto parameters = assets->scanJson(path);
+       auto name = parameters.getString("name");
+       if (m_terrainSelectors.contains(name))
+         throw TerrainException(strf("Duplicate terrain generator name '{}'", name));
+@@ -75,9 +75,9 @@ TerrainDatabase::TerrainDatabase() {
+   scanFiles(RidgeBlocksSelector::Name);
+ 
+   auto& files = assets->scanExtension("terrain");
+-  assets->queueJsons(files);
++  assets->queueScanJsons(files);
+   for (auto& path : files) {
+-    auto parameters = assets->json(path);
++    auto parameters = assets->scanJson(path);
+     auto name = parameters.getString("name");
+     auto type = parameters.getString("type");
+     if (m_terrainSelectors.contains(name))
+diff --git a/source/game/StarTileDamage.hpp b/source/game/StarTileDamage.hpp
+index 2627d52..5d84420 100644
+--- a/source/game/StarTileDamage.hpp
++++ b/source/game/StarTileDamage.hpp
+@@ -101,12 +101,13 @@ public:
+ private:
+   void updateDamageEffectPercentage();
+ 
++  // Ordered to avoid padding, every tile holds two of these.
++  Vec2F m_damageSourcePosition;
+   float m_damagePercentage;
+   float m_damageEffectTimeFactor;
+-  bool m_harvested;
+-  Vec2F m_damageSourcePosition;
+-  TileDamageType m_damageType;
+   float m_damageEffectPercentage;
++  TileDamageType m_damageType;
++  bool m_harvested;
+ };
+ 
+ class EntityTileDamageStatus : public NetElementGroup {
+diff --git a/source/game/StarTreasure.cpp b/source/game/StarTreasure.cpp
+index e74ede0..e7fe7ca 100644
+--- a/source/game/StarTreasure.cpp
++++ b/source/game/StarTreasure.cpp
+@@ -16,11 +16,11 @@ TreasureDatabase::TreasureDatabase() {
+   auto& treasurePools = assets->scanExtension("treasurepools");
+   auto& treasureChests = assets->scanExtension("treasurechests");
+ 
+-  assets->queueJsons(treasurePools);
+-  assets->queueJsons(treasureChests);
++  assets->queueScanJsons(treasurePools);
++  assets->queueScanJsons(treasureChests);
+ 
+   for (auto& file : treasurePools) {
+-    for (auto const& pair : assets->json(file).iterateObject()) {
++    for (auto const& pair : assets->scanJson(file).iterateObject()) {
+       if (m_treasurePools.contains(pair.first))
+         throw TreasureException(strf("Duplicate TreasurePool config '{}' from file '{}'", pair.first, file));
+ 
+@@ -71,7 +71,7 @@ TreasureDatabase::TreasureDatabase() {
+   }
+ 
+   for (auto& file : treasureChests) {
+-    for (auto const& pair : assets->json(file).iterateObject()) {
++    for (auto const& pair : assets->scanJson(file).iterateObject()) {
+       if (m_treasureChestSets.contains(pair.first))
+         throw TreasureException(strf("Duplicate TreasureChestSet config '{}' from file '{}'", pair.first, file));
+ 
+diff --git a/source/game/StarVehicleDatabase.cpp b/source/game/StarVehicleDatabase.cpp
+index 6c5d71a..47fa623 100644
+--- a/source/game/StarVehicleDatabase.cpp
++++ b/source/game/StarVehicleDatabase.cpp
+@@ -12,10 +12,10 @@ namespace Star {
+ VehicleDatabase::VehicleDatabase() : m_rebuilder(make_shared<Rebuilder>("vehicle")) {
+   auto assets = Root::singleton().assets();
+   auto& files = assets->scanExtension("vehicle");
+-  assets->queueJsons(files);
++  assets->queueScanJsons(files);
+   for (String file : files) {
+     try {
+-      auto config = assets->json(file);
++      auto config = assets->scanJson(file);
+       String name = config.getString("name");
+ 
+       if (m_vehicles.contains(name))
+diff --git a/source/game/StarWorldTiles.hpp b/source/game/StarWorldTiles.hpp
+index 2b73b7d..b6e2cd6 100644
+--- a/source/game/StarWorldTiles.hpp
++++ b/source/game/StarWorldTiles.hpp
+@@ -41,7 +41,11 @@ struct WorldTile {
+   CollisionKind collision;
+ 
+   bool collisionCacheDirty;
+-  StaticList<CollisionBlock, CollisionGenerator::MaximumCollisionsPerSpace> collisionCache;
++  // At most CollisionGenerator::MaximumCollisionsPerSpace blocks. Kept on the
++  // heap rather than inline: most tiles are empty space or never have their
++  // collision queried, and an inline StaticList of 4 blocks made up more than
++  // half of every tile (164 of 248 bytes on 32-bit, 232 of 320 on 64-bit).
++  List<CollisionBlock> collisionCache;
+ 
+   BiomeIndex blockBiomeIndex;
+   BiomeIndex environmentBiomeIndex;
+diff --git a/source/test/CMakeLists.txt b/source/test/CMakeLists.txt
+index 0718ee9..1124a1e 100644
+--- a/source/test/CMakeLists.txt
++++ b/source/test/CMakeLists.txt
+@@ -9,6 +9,9 @@ INCLUDE_DIRECTORIES (
+ # Add top-level test directory so  gtest-all.cc can find its own include file
+ INCLUDE_DIRECTORIES (.)
+ 
++# For header-only renderer helpers (StarTextureAtlas.hpp)
++INCLUDE_DIRECTORIES (${PROJECT_SOURCE_DIR}/application)
++
+ SET (star_core_tests_SOURCES
+       gtest/gtest-all.cc
+ 
+@@ -51,6 +54,7 @@ SET (star_core_tests_SOURCES
+       shell_parse.cpp
+       string_test.cpp
+       strong_typedef_test.cpp
++      texture_atlas_test.cpp
+       thread_test.cpp
+       worker_pool_test.cpp
+       variant_test.cpp
+diff --git a/source/test/texture_atlas_test.cpp b/source/test/texture_atlas_test.cpp
+new file mode 100644
+index 0000000..e0b53fa
+--- /dev/null
++++ b/source/test/texture_atlas_test.cpp
+@@ -0,0 +1,101 @@
++#include "StarTextureAtlas.hpp"
++
++#include "gtest/gtest.h"
++
++using namespace Star;
++
++namespace {
++
++// Atlas set that only records what the renderer would be asked to do.
++class TestAtlasSet : public TextureAtlasSet<int> {
++public:
++  TestAtlasSet(unsigned cellSize, unsigned atlasNumCells) : TextureAtlasSet<int>(cellSize, atlasNumCells) {}
++
++  int liveAtlases = 0;
++  int nextAtlas = 0;
++  size_t copies = 0;
++
++protected:
++  int createAtlasTexture(Vec2U const&, PixelFormat) override {
++    ++liveAtlases;
++    return nextAtlas++;
++  }
++
++  void destroyAtlasTexture(int const&) override {
++    --liveAtlases;
++  }
++
++  void copyAtlasPixels(int const&, Vec2U const&, Image const&) override {
++    ++copies;
++  }
++};
++
++Image testImage(unsigned width, unsigned height) {
++  return Image::filled({width, height}, Vec4B(10, 20, 30, 255), PixelFormat::RGBA32);
++}
++
++}
++
++TEST(TextureAtlasTest, ImageSizeWithoutKeptImages) {
++  for (bool keepImages : {true, false}) {
++    TestAtlasSet atlasSet(16, 4);
++    atlasSet.setKeepImages(keepImages);
++
++    auto bordered = atlasSet.addTexture(testImage(20, 7), true);
++    auto plain = atlasSet.addTexture(testImage(5, 9), false);
++
++    EXPECT_EQ(bordered->imageSize(), Vec2U(20, 7));
++    EXPECT_EQ(plain->imageSize(), Vec2U(5, 9));
++    EXPECT_EQ(bordered->atlasTextureCoordinates().size(), Vec2U(20, 7));
++    EXPECT_EQ(plain->atlasTextureCoordinates().size(), Vec2U(5, 9));
++  }
++}
++
++TEST(TextureAtlasTest, CompressionWithoutKeptImagesOnlyFreesEmptyAtlases) {
++  TestAtlasSet atlasSet(16, 2);
++  atlasSet.setKeepImages(false);
++
++  // Each 30x30 image (+2 border) takes all four cells of a 2x2 atlas.
++  auto a = atlasSet.addTexture(testImage(30, 30));
++  auto b = atlasSet.addTexture(testImage(30, 30));
++  auto c = atlasSet.addTexture(testImage(10, 10));
++  EXPECT_EQ(atlasSet.totalAtlases(), 3u);
++  EXPECT_EQ(atlasSet.liveAtlases, 3);
++
++  size_t copiesBefore = atlasSet.copies;
++  atlasSet.freeTexture(b);
++  atlasSet.compressionPass();
++  // The emptied atlas is destroyed, nothing is re-uploaded.
++  EXPECT_EQ(atlasSet.totalAtlases(), 2u);
++  EXPECT_EQ(atlasSet.liveAtlases, 2);
++  EXPECT_EQ(atlasSet.copies, copiesBefore);
++  EXPECT_FALSE(a->expired());
++  EXPECT_FALSE(c->expired());
++  EXPECT_TRUE(b->expired());
++}
++
++TEST(TextureAtlasTest, CompressionWithKeptImagesMovesTextures) {
++  TestAtlasSet atlasSet(16, 2);
++
++  // 10x10 (+2 border) takes one cell, so four of them fill a 2x2 atlas and the
++  // fifth goes to a second atlas.
++  List<TestAtlasSet::TextureHandle> small;
++  for (int i = 0; i < 4; ++i)
++    small.append(atlasSet.addTexture(testImage(10, 10)));
++  auto b = atlasSet.addTexture(testImage(10, 10));
++  EXPECT_EQ(atlasSet.totalAtlases(), 2u);
++  auto a = small[0];
++  EXPECT_NE(a->atlasTexture(), b->atlasTexture());
++
++  // Leave one texture in each atlas, compression should merge them by
++  // re-uploading the kept image of one of them.
++  for (int i = 1; i < 4; ++i)
++    atlasSet.freeTexture(small[i]);
++  size_t copiesBefore = atlasSet.copies;
++  atlasSet.compressionPass();
++  EXPECT_EQ(atlasSet.totalAtlases(), 1u);
++  EXPECT_GT(atlasSet.copies, copiesBefore);
++  EXPECT_EQ(a->atlasTexture(), b->atlasTexture());
++  EXPECT_EQ(a->imageSize(), Vec2U(10, 10));
++  EXPECT_EQ(b->imageSize(), Vec2U(10, 10));
++}
+-- 
+2.56.1
+

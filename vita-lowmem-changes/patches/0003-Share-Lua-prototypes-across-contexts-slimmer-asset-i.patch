@@ -1,0 +1,941 @@
+From 2d5725cdda483fe9e0fac0f79b6527123daf6986 Mon Sep 17 00:00:00 2001
+From: sergey <sofunnyhell@gmail.com>
+Date: Wed, 30 Dec 2026 22:59:19 +0300
+Subject: [PATCH 3/3] Share Lua prototypes across contexts, slimmer asset
+ index, more lazy DBs
+
+- LuaRoot::ScriptCache keeps one parsed chunk per script per engine;
+  contexts run their own closure over the shared prototypes
+  (lua_cloneclosure added to the vendored Lua 5.3) instead of undumping
+  bytecode per context. 50 contexts x 200 functions: 4.26 MB -> 821 KB.
+  Cache clears requested from the reload listener are deferred to the
+  engine's thread.
+- Assets: AssetFileDescriptor::sourceName is left empty when equal to the
+  index key; extension sets are built on demand by scanExtension() instead
+  of copying every asset path.
+- StatusEffectDatabase and CodexDatabase keep only name -> asset path.
+- Tests: LuaTest.SharedChunkIsolation, LuaTest.SharedChunkMemory.
+- doc/vita-lowmem.md: sections 1.7, 1.8, Lua GC config, resource estimates.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ doc/vita-lowmem.md                       | 147 +++++++++++++++++++++--
+ source/base/StarAssets.cpp               |  78 +++++++++---
+ source/base/StarAssets.hpp               |  13 +-
+ source/core/StarLua.cpp                  |  28 +++++
+ source/core/StarLua.hpp                  |  11 ++
+ source/extern/lua.h                      |   5 +
+ source/extern/lua/lapi.c                 |  15 +++
+ source/game/StarCodexDatabase.cpp        |  58 +++++++--
+ source/game/StarCodexDatabase.hpp        |  15 ++-
+ source/game/StarRoot.cpp                 |   7 ++
+ source/game/StarStatusEffectDatabase.cpp |  19 +--
+ source/game/StarStatusEffectDatabase.hpp |   4 +-
+ source/game/scripting/StarLuaRoot.cpp    |  27 ++++-
+ source/game/scripting/StarLuaRoot.hpp    |  17 ++-
+ source/test/lua_test.cpp                 |  91 ++++++++++++++
+ 15 files changed, 472 insertions(+), 63 deletions(-)
+
+diff --git a/doc/vita-lowmem.md b/doc/vita-lowmem.md
+index a9dabeb..094daf3 100644
+--- a/doc/vita-lowmem.md
++++ b/doc/vita-lowmem.md
+@@ -107,6 +107,8 @@ maintenance-поток `Root`.
+ | `BehaviorDatabase` | JSON всех `.behavior` + **все деревья, построенные на старте** (модули инлайнятся → дублирование) | пути + деревья строятся при первом запросе, TTL-кэш |
+ | `QuestTemplateDatabase` | все шаблоны квестов вместе с полным JSON | пути + TTL-кэш |
+ | `StagehandDatabase` | JSON всех `.stagehand` | пути |
++| `StatusEffectDatabase` | разобранные конфиги всех эффектов (с `effectConfig`) | пути, конфиг собирается из JSON по запросу |
++| `CodexDatabase` | тексты всех кодексов | пути + TTL-кэш; `codexes()` читает всё разово (только `ItemDatabase` при старте) |
+ 
+ Все остальные базы читают файлы на старте через `scanJson`/`queueScanJsons`,
+ так что при `lowMemoryScan` нет пика из-за кэша ассетов. Кроме того,
+@@ -121,6 +123,42 @@ maintenance-поток `Root`.
+ 
+ ---
+ 
++### 1.7 Индекс ассетов
++* `AssetFileDescriptor::sourceName` внутри `Assets` пустой, если совпадает с
++  ключом `m_files` (почти всегда). Так у каждого файла из `.pak` хранится на
++  одну копию пути меньше. `assetDescriptor()` по-прежнему отдаёт его
++  заполненным.
++* `m_filesByExtension` раньше хранил ещё одну копию пути **каждого** файла.
++  Теперь множество строится в `scanExtension()` при первом запросе этого
++  расширения. Запрашивают только конфиги (`.object`, `.item`, `.monstertype`…),
++  так что png/ogg/frames/animation — а это большая часть файлов — там больше
++  не копируются. Построение — проход по `m_files` с `endsWith`, без аллокаций
++  на файл; при ~45 тыс. файлов и ~40 расширениях на старте это ~1.8 млн
++  сравнений.
++
++Оценка: на ~45 тыс. файлов минус ~5–7 МБ (две копии пути ~70–90 Б каждая,
++плюс слоты хэш-таблицы).
++
++### 1.8 Lua: прототипы скриптов больше не копируются в каждый контекст
++`LuaRoot::ScriptCache` хранил байткод, и каждый `createContext()` заново делал
++undump каждого скрипта (и каждого `require`). В итоге у **каждого** NPC, монстра,
++объекта со скриптом и т.д. были свои копии всех `Proto` (код, константы,
++отладочная информация). Теперь:
++* `LuaEngine::loadChunk()` парсит скрипт один раз на движок;
++* `LuaContext::load(LuaFunction)` создаёт новое замыкание над тем же `Proto`
++  (`lua_cloneclosure`, добавлено в вендорный Lua 5.3 в `lapi.c`) с `_ENV`
++  контекста. Локальные переменные верхнего уровня, глобалы и функции у каждого
++  контекста свои, как и раньше. `Proto` в 5.3 неизменяем (кроме кэша
++  замыканий, а тот сверяет апвэлью), так что изоляция не страдает.
++* Сброс кэша из reload-listener'а теперь откладывается до потока движка:
++  Lua-хэндлы нельзя освобождать из чужого потока.
++
++Замер (`LuaTest.SharedChunkMemory`, 200 функций, 50 контекстов):
++**821 КБ вместо 4.26 МБ**, то есть ~68 КБ на контекст на этот скрипт.
++Заодно спавн сущностей стал дешевле по CPU: нет undump на каждый контекст.
++Проверено тестами `LuaTest.*`, а также стресс-тестом под ASan с
++`LUAI_ASSERT`/`LUA_USE_APICHECK` и GC с pause 0.
++
+ ## 2. Рекомендуемые конфиги
+ 
+ `sbinit.config`:
+@@ -155,6 +193,21 @@ maintenance-поток `Root`.
+ 
+ CMake: `-DSTAR_STREAM_AUDIO=ON`, без jemalloc/mimalloc/rpmalloc.
+ 
++Lua GC (патчи ассетов в мод-папке; в opensb по умолчанию 1.2/1.2). Ключи
++`luaGcPause` и `luaGcStepMultiplier` читаются из `/client.config`,
++`/worldserver.config` и `/universe_server.config`. Например,
++`client.config.patch`:
++```json
++[
++  { "op" : "replace", "path" : "/luaGcPause", "value" : 1.05 },
++  { "op" : "replace", "path" : "/luaGcStepMultiplier", "value" : 2.0 }
++]
++```
++(для `worldserver.config` и `universe_server.config` — то же самое; `add`,
++если ключа ещё нет). `pause` 1.05 — новый цикл GC начинается при +5% памяти,
++а не при +20%: пик Lua-кучи ниже, CPU на GC больше. Подбирать по логу
++`client_*_lua_mem` / `server_*_lua_mem` (LogMap, отладочный оверлей).
++
+ ---
+ 
+ ## 3. Что ещё делать, по убыванию выгоды
+@@ -181,22 +234,26 @@ CMake: `-DSTAR_STREAM_AUDIO=ON`, без jemalloc/mimalloc/rpmalloc.
+ * `/universe_server.config`, `/worldserver.config` → лимиты спавна и монстров.
+ 
+ ### 3.2 Базы данных, которые держат все конфиги вечно (*в основном сделано, см. 1.6*)
+-Осталось: `StatusEffectDatabase` (`UniqueStatusEffectConfig` с JSON),
+-`CodexDatabase` (тексты всех кодексов; `allCodexes()` отдаёт всю карту, так что
+-понадобится менять API), `PlantDatabase`, `BiomeDatabase`, `TechDatabase`,
+-`TreasureDatabase`, `SpeciesDatabase`. Скорее всего, они меньше первой группы,
+-так что сначала замерить (п. 0).
++Осталось: `PlantDatabase`, `BiomeDatabase`, `TechDatabase` (~30 техник),
++`TreasureDatabase`, `SpeciesDatabase`. Это разобранные структуры, которые
++нужны при генерации мира, а не сырой JSON; по оценке они дают единицы МБ на
++всех. Сначала замерить (п. 0).
+ 
+ Мелочь: каждый `HashTtlCache` использует `BlockAllocator` на 1024 элемента,
+ то есть при первой вставке выделяется ~40 КБ. Кэшей сейчас около десятка.
+ 
+-### 3.3 Индекс ассетов
++### 3.3 Индекс ассетов (*частично сделано, см. 1.7*)
+ `Assets::m_files` + `m_filesByExtension` + `PackedAssetSource::m_index`:
+ для каждого файла в `.pak` хранятся 3–4 `String` (24 Б + куча, если длиннее 15
+ символов) и узлы хэш-таблиц. На десятках тысяч файлов это порядка **20–30 МБ**.
+-Варианты: строковый пул + отсортированный `vector` с хэшами путей; не хранить
+-`sourceName` отдельно, если он совпадает с ключом; через `pathIgnore` выкинуть
+-ненужное (`/cinematics`, лишнюю музыку, UI для фич, которых нет на Vita).
++Осталось: `PackedAssetSource::m_index` (`OrderedHashMap<String, pair<u64,u64>>`)
++держит ещё одну копию пути. Порядок в нём важен: в этом порядке применяются
++патчи из одного источника. Можно сделать строковый пул или отсортированный
++`vector`, либо хотя бы `uint32_t` для смещений (`.pak` < 4 ГБ). Через
++`pathIgnore` можно выкинуть ненужное (`/cinematics`, лишнюю музыку).
++
++`ItemDatabase::ItemData` (~10 тыс. предметов): `assetsConfig`, `directory` и
++`filename` дублируют друг друга, это ~1–2 МБ.
+ 
+ ### 3.4 Картинки: копии кадров и директив
+ * `loadImage` для `sheet.png:frame` делает `subImage` → **копию** кадра, а
+@@ -209,14 +266,13 @@ CMake: `-DSTAR_STREAM_AUDIO=ON`, без jemalloc/mimalloc/rpmalloc.
+   палитровые текстуры P8 — для пиксель-арта это естественно, но атлас тогда
+   нужен по палитрам.
+ 
+-### 3.5 Lua
++### 3.5 Lua (*главное сделано, см. 1.8*)
+ На клиенте один `LuaRoot`, плюс по одному на каждый `WorldServer` и ещё один
+ в `ItemDatabase`. Каждый `createContext()` делает shallow copy глобального
+ окружения, а скрипты сущности (NPC/монстры с behavior-деревьями) тянут свои
+ модули в каждый контекст. Что делать:
+-* логировать `LuaRoot::luaMemoryUsage()` вместе со статистикой ассетов;
+-* `luaGcPause` / `luaGcStepMultiplier` (в opensb = 1.2/1.2) — меньше pause →
+-  меньше пик памяти, больше CPU;
++* ~~логировать `luaMemoryUsage()`~~ — уже есть в LogMap (`*_lua_mem`);
++* ~~настраивать GC~~ — уже настраивается из ассетов, см. раздел 2;
+ * свой аллокатор для `lua_newstate` с пулами под мелкие блоки (малые
+   аллокации в newlib дорогие по оверхеду).
+ 
+@@ -235,3 +291,68 @@ CMake: `-DSTAR_STREAM_AUDIO=ON`, без jemalloc/mimalloc/rpmalloc.
+ Lua-контексты и аниматоры. Тайлы тоже дважды. Если бюджета всё равно не хватит,
+ следующий шаг — общий тайловый массив сервера и клиента для local-соединения.
+ Это большая переделка, начинать надо с 3.1 и 3.2.
++
++---
++
++## 4. Оценка расходов (до замеров на железе)
++
++Это **оценки по коду**, а не замеры: ванильных ассетов на машине разработки
++нет. Исходные допущения: ~45 тыс. файлов в `packed.pak`, ~100 МБ JSON в
++сумме, ~10 тыс. предметов, одиночная игра на планете (локальный сервер +
++клиент), 30–50 скриптовых сущностей рядом, 32-бит ARM. Реальные цифры
++снимать по п. 0; в первую очередь сверить строки, помеченные (!).
++
++### 4.1 Основная RAM во время игры
++
++| Статья | opensb как есть | Эта ветка, с настройками из п. 2 | Чем снижено |
++|---|---|---|---|
++| Код и статические данные | 30–40 МБ | 30–40 МБ | — (п. 3.6 не делался) |
++| Индекс ассетов | 20–25 МБ | 13–18 МБ | 1.7 |
++| Конфиги в базах (постоянно) | 40–80 МБ (!) | 10–20 МБ | 1.2, 1.6 |
++| JSON в кэше ассетов (TTL) | 20–60 МБ | 10–25 МБ | `assetTimeToLive` 8 |
++| Текстуры: CPU-копии | 2 × рабочий набор (60–150 МБ) | 0–1 × на время TTL (10–30 МБ) | 1.1 |
++| Текстуры: GL-атласы | ≥192 МБ (3 × 4096²) + рост | 30–80 МБ (small/medium) | 1.1 (!) |
++| Reference/маски директив | до 64 МБ | до 4 МБ | `referenceImagePixelBudget` |
++| Тайлы мира (сервер + клиент) | 15–30 МБ | 6–13 МБ | 1.5 |
++| Lua (все `LuaRoot`) | 30–70 МБ (!) | 12–30 МБ | 1.8 |
++| Звук | 15–30 МБ | 3–8 МБ | 1.3, `audioDecompressLimit` |
++| Шрифты, UI, сущности, сеть | 15–25 МБ | 15–25 МБ | — |
++| Фрагментация кучи newlib | +10–20 % | +10–20 % | — |
++| **Итого** | **~500–700 МБ** | **~170–280 МБ** | |
++
++Если vitaGL держит текстуры в CDRAM (128 МБ, отдельно от основной RAM),
++строка про GL-атласы уходит из основной RAM. Тогда основная RAM — **~140–220 МБ**.
++Это укладывается в 256 МБ при условии, что фрагментация в newlib не съест
++запас; при бюджете 360 МБ запас большой.
++
++### 4.2 Пик при запуске
++
++* Без `lowMemoryScan`: все `.item/.object/.monstertype/...` разобраны и лежат в
++  кэше одновременно, это **~200–350 МБ** JSON-деревьев (!). Вероятная причина
++  падений до главного меню.
++* С `lowMemoryScan`: в памяти один файл за раз плюс итоговые индексы, пик
++  **~60–120 МБ** сверх кода.
++
++### 4.3 CPU и время
++
++| Что | Цена | Комментарий |
++|---|---|---|
++| `lowMemoryScan` | запуск дольше на **~+20–40 %** | файлы, которые потом нужны через `json()`, парсятся второй раз; на Cortex-A9 (~10–20 МБ/с JSON) это **+5–15 с** |
++| `scanExtension` по требованию | +50–150 мс на старте | ~40 расширений × проход по 45 тыс. ключей |
++| Ленивые базы | разовые подтормаживания при первом появлении типа | тип монстра 1–5 мс, дерево поведения с модулями 5–30 мс, NPC 1–3 мс; повтор только если тип не использовался >10 с (TTL кэшей) |
++| Lua: общие прототипы | **выигрыш** | нет undump на каждый контекст, спавн дешевле на 0.5–3 мс на сущность |
++| Lua GC pause 1.05 | +3–8 % CPU кадра в скриптовых сценах | ниже пик Lua-кучи; подбирать |
++| Атласы small (1024²) | больше смен текстур и draw call'ов | на заполненной сцене +10–30 % вызовов отрисовки; при просадке FPS пробовать medium |
++| `textureAtlasKeepImages=false` | атласы не дефрагментируются | со временем страниц больше, чем нужно; видно по `textureAtlasMaxSize` и количеству страниц (!) |
++| `STAR_STREAM_AUDIO` | декодирование Vorbis из `.pak` на лету | 1–3 % CPU на трек, плюс чтение с карты памяти |
++| `audioDecompressLimit` 1 с | звуки длиннее 1 с декодируются при каждом проигрывании | +1–2 % CPU в бою с частыми эффектами |
++| Кэш коллизий в куче | пренебрежимо | одна аллокация на твёрдый тайл при пересчёте |
++
++### 4.4 Что сделать первым делом на железе
++
++1. Собрать с `logLevel: debug` и снять 5-секундный лог `Assets cache:` вместе с
++   `sceKernelGetFreeMemorySize()` у главного меню, на корабле и на планете.
++2. Сверить строки с (!): конфиги баз, GL-атласы, Lua (`*_lua_mem` в LogMap).
++3. Если не хватает, то по убыванию выгоды: CDRAM для текстур → `PackedAssetSource`
++   индекс (3.3) → вынести кэш коллизий из тайлов совсем (3.1) → общие тайлы
++   сервера и клиента (3.7).
+diff --git a/source/base/StarAssets.cpp b/source/base/StarAssets.cpp
+index 864b81a..89c7019 100644
+--- a/source/base/StarAssets.cpp
++++ b/source/base/StarAssets.cpp
+@@ -27,6 +27,13 @@
+ 
+ namespace Star {
+ 
++// The name to open a file by in its source: AssetFileDescriptor::sourceName,
++// or the index key itself when that is empty.
++template <typename Entry>
++static String const& assetSourceFileName(Entry const& entry) {
++  return entry.second.sourceName.empty() ? entry.first : entry.second.sourceName;
++}
++
+ // if a ptr is returned, can be optionally used to format an error
+ static const char* validateBasePath(std::string_view const& basePath) {
+   if (AssetPath::isRemote(basePath))
+@@ -315,8 +322,10 @@ Assets::Assets(Settings settings, StringList assetSources) {
+ 
+       callbacks.registerCallback("erase", [this](String const& path) -> bool {
+         bool erased = m_files.erase(path);
+-        if (erased)
+-          m_filesByExtension[AssetPath::extension(path).toLower()].erase(path);
++        if (erased) {
++          MutexLocker locker(m_filesByExtensionMutex);
++          m_filesByExtension.clear();
++        }
+         return erased;
+       });
+ 
+@@ -367,11 +376,15 @@ Assets::Assets(Settings settings, StringList assetSources) {
+         }
+       }
+ 
+-      auto& descriptor = m_files[filename];
+-      descriptor.sourceName = filename;
+-      descriptor.source = source;
+-      m_filesByExtension[AssetPath::extension(filename).toLower()].insert(filename);
++      auto entry = m_files.insert(filename, {}).first;
++      // Overridden by a file whose name differs only in case: the key keeps
++      // the first spelling, so remember how this source spells it.
++      entry->second.sourceName = entry->first == filename ? String() : filename;
++      entry->second.source = source;
+     }
++
++    MutexLocker locker(m_filesByExtensionMutex);
++    m_filesByExtension.clear();
+   };
+ 
+   auto runLoadScripts = [&](String const& groupName, String const& sourcePath, AssetSourcePtr source) {
+@@ -436,11 +449,12 @@ Assets::Assets(Settings settings, StringList assetSources) {
+       }
+     }
+ 
+-    auto const& descriptor = m_files.get(assetPath);
++    auto const& entry = *m_files.find(assetPath);
++    auto const& descriptor = entry.second;
+ 
+     if (digestFile) {
+       digest.push(assetPath);
+-      digest.push(DataStreamBuffer::serialize(descriptor.source->open(descriptor.sourceName)->size()));
++      digest.push(DataStreamBuffer::serialize(descriptor.source->open(assetSourceFileName(entry))->size()));
+       for (auto const& pair : descriptor.patchSources)
+         digest.push(DataStreamBuffer::serialize(pair.second->open(AssetPath::removeSubPath(pair.first))->size()));
+     }
+@@ -510,7 +524,12 @@ bool Assets::assetExists(String const& path) const {
+ 
+ Maybe<Assets::AssetFileDescriptor> Assets::assetDescriptor(String const& path) const {
+   MutexLocker assetsLocker(m_assetsMutex);
+-  return m_files.maybe(path);
++  auto i = m_files.find(path);
++  if (i == m_files.end())
++    return {};
++  AssetFileDescriptor descriptor = i->second;
++  descriptor.sourceName = assetSourceFileName(*i);
++  return descriptor;
+ }
+ 
+ String Assets::assetSource(String const& path) const {
+@@ -563,8 +582,26 @@ StringList Assets::scan(String const& prefix, String const& suffix) const {
+ const CaseInsensitiveStringSet NullExtensionScan;
+ 
+ CaseInsensitiveStringSet const& Assets::scanExtension(String const& extension) const {
+-  auto find = m_filesByExtension.find(extension.beginsWith(".") ? extension.substr(1) : extension);
+-  return find != m_filesByExtension.end() ? find->second : NullExtensionScan;
++  String key = (extension.beginsWith(".") ? extension.substr(1) : extension).toLower();
++  // A file's extension never contains '.' or '/', so nothing can match.
++  if (key.hasChar('.') || key.hasChar('/'))
++    return NullExtensionScan;
++
++  MutexLocker locker(m_filesByExtensionMutex);
++  auto find = m_filesByExtension.find(key);
++  if (find != m_filesByExtension.end())
++    return find->second;
++
++  // Same as AssetPath::extension(file) == key, without allocating per file:
++  // key has no '.' or '/', so a file ending in ".key" has exactly that as
++  // its last extension.
++  String suffix = "." + key;
++  CaseInsensitiveStringSet files;
++  for (auto const& entry : m_files) {
++    if (key.empty() ? AssetPath::extension(entry.first).empty() : entry.first.endsWith(suffix, String::CaseInsensitive))
++      files.insert(entry.first);
++  }
++  return m_filesByExtension.insert(std::move(key), std::move(files)).first->second;
+ }
+ 
+ Json Assets::json(String const& path) const {
+@@ -1139,24 +1176,29 @@ FramesSpecificationConstPtr Assets::bestFramesSpecification(String const& image)
+ }
+ 
+ IODevicePtr Assets::open(String const& path) const {
+-  if (auto p = m_files.ptr(path))
+-    return p->source->open(p->sourceName);
++  auto i = m_files.find(path);
++  if (i != m_files.end())
++    return i->second.source->open(assetSourceFileName(*i));
+   throw AssetException(strf("No such asset '{}'", path));
+ }
+ 
+ ByteArray Assets::read(String const& path) const {
+-  if (auto p = m_files.ptr(path))
+-    return p->source->read(p->sourceName);
++  auto i = m_files.find(path);
++  if (i != m_files.end())
++    return i->second.source->read(assetSourceFileName(*i));
+   throw AssetException(strf("No such asset '{}'", path));
+ }
+ 
+ ImageConstPtr Assets::readImage(String const& path) const {
+-  if (auto p = m_files.ptr(path)) {
++  auto i = m_files.find(path);
++  if (i != m_files.end()) {
++    auto p = &i->second;
++    String const& sourceName = assetSourceFileName(*i);
+     ImageConstPtr image;
+     if (auto memorySource = as<MemoryAssetSource>(p->source))
+-      image = memorySource->image(p->sourceName);
++      image = memorySource->image(sourceName);
+     if (!image)
+-      image = make_shared<Image>(Image::readPng(p->source->open(p->sourceName)));
++      image = make_shared<Image>(Image::readPng(p->source->open(sourceName)));
+ 
+     if (!p->patchSources.empty()) {
+       return applyImagePatches(image, path, p->patchSources);
+diff --git a/source/base/StarAssets.hpp b/source/base/StarAssets.hpp
+index c86e887..d067577 100644
+--- a/source/base/StarAssets.hpp
++++ b/source/base/StarAssets.hpp
+@@ -171,7 +171,9 @@ public:
+   };
+ 
+   struct AssetFileDescriptor {
+-    // The mixed case original source name;
++    // The mixed case original source name. Inside Assets this is left empty
++    // when it is the same as the index key (almost always), so that every
++    // asset path is not stored twice; assetDescriptor() always fills it in.
+     String sourceName;
+     // The source that has the primary asset copy
+     AssetSourcePtr source;
+@@ -383,8 +385,13 @@ private:
+ 
+   // Maps the source asset name to the source containing it
+   CaseInsensitiveStringMap<AssetFileDescriptor> m_files;
+-  // Maps an extension to the files with that extension
+-  CaseInsensitiveStringMap<CaseInsensitiveStringSet> m_filesByExtension;
++  // Maps a lower case extension to the files with that extension. Built on
++  // demand by scanExtension() for the extensions that are actually scanned
++  // (configs, not images or sounds), instead of keeping a copy of every asset
++  // path. Values are never removed or rebuilt once m_files is final, so the
++  // references scanExtension() returns stay valid.
++  mutable Mutex m_filesByExtensionMutex;
++  mutable StableHashMap<String, CaseInsensitiveStringSet> m_filesByExtension;
+ 
+   ByteArray m_digest;
+ 
+diff --git a/source/core/StarLua.cpp b/source/core/StarLua.cpp
+index 8c59dd2..af767d0 100644
+--- a/source/core/StarLua.cpp
++++ b/source/core/StarLua.cpp
+@@ -100,6 +100,10 @@ void LuaContext::load(ByteArray const& contents, String const& name) {
+   load(contents.ptr(), contents.size(), name.utf8Ptr());
+ }
+ 
++void LuaContext::load(LuaFunction const& chunk) {
++  engine().contextLoad(handleIndex(), chunk);
++}
++
+ void LuaContext::setRequireFunction(RequireFunction requireFunction) {
+   engine().setContextRequire(handleIndex(), std::move(requireFunction));
+ }
+@@ -464,6 +468,13 @@ ByteArray LuaEngine::compile(char const* contents, size_t size, char const* name
+   return compiledScript;
+ }
+ 
++LuaFunction LuaEngine::loadChunk(char const* contents, size_t size, char const* name) {
++  lua_checkstack(m_state, 1);
++
++  handleError(m_state, luaL_loadbuffer(m_state, contents, size, name));
++  return LuaFunction(LuaDetail::LuaHandle(RefPtr<LuaEngine>(this), popHandle(m_state)));
++}
++
+ ByteArray LuaEngine::compile(String const& contents, String const& name) {
+   return compile(contents.utf8Ptr(), contents.utf8Size(), name.empty() ? nullptr : name.utf8Ptr());
+ }
+@@ -979,6 +990,23 @@ void LuaEngine::contextLoad(int handleIndex, char const* contents, size_t size,
+   handleError(m_state, res);
+ }
+ 
++void LuaEngine::contextLoad(int handleIndex, LuaFunction const& chunk) {
++  starAssert(&chunk.engine() == this);
++  lua_checkstack(m_state, 3);
++
++  // A new closure over the chunk's prototype, with the context env as _ENV.
++  pushHandle(m_state, chunk.handleIndex());
++  lua_cloneclosure(m_state, -1);
++  lua_remove(m_state, -2);
++  pushHandle(m_state, handleIndex);
++  lua_setupvalue(m_state, -2, 1);
++
++  incrementRecursionLevel();
++  int res = pcallWithTraceback(m_state, 0, 0);
++  decrementRecursionLevel();
++  handleError(m_state, res);
++}
++
+ LuaDetail::LuaFunctionReturn LuaEngine::contextEval(int handleIndex, String const& lua) {
+   int stackSize = lua_gettop(m_state);
+   lua_checkstack(m_state, 2);
+diff --git a/source/core/StarLua.hpp b/source/core/StarLua.hpp
+index 80b6929..e438a40 100644
+--- a/source/core/StarLua.hpp
++++ b/source/core/StarLua.hpp
+@@ -332,6 +332,10 @@ public:
+   void load(char const* contents, size_t size, char const* name = nullptr);
+   void load(String const& contents, String const& name = String());
+   void load(ByteArray const& contents, String const& name = String());
++  // Runs a chunk from LuaEngine::loadChunk in this context. The chunk's
++  // prototypes are shared with every other context that runs it rather than
++  // copied, which is what loading the same bytecode in each context did.
++  void load(LuaFunction const& chunk);
+ 
+   // Evaluate a piece of lua code in this context, similar to the lua repl.
+   // Can evaluate both expressions and statements.
+@@ -526,6 +530,12 @@ public:
+   ByteArray compile(String const& contents, String const& name = String());
+   ByteArray compile(ByteArray const& contents, String const& name = String());
+ 
++  // Parses a script once into a chunk for LuaContext::load(LuaFunction). Each
++  // context runs its own closure with its own _ENV, only the (immutable)
++  // function prototypes are shared, so scripts stay as isolated as with
++  // compile() and per-context bytecode, without a prototype copy per context.
++  LuaFunction loadChunk(char const* contents, size_t size, char const* name = nullptr);
++
+   // Returns the debug info of the state.
+   lua_Debug const& debugInfo(int level = 1, const char* what = "nSlu");
+ 
+@@ -685,6 +695,7 @@ private:
+   void setContextRequire(int handleIndex, LuaContext::RequireFunction requireFunction);
+ 
+   void contextLoad(int handleIndex, char const* contents, size_t size, char const* name);
++  void contextLoad(int handleIndex, LuaFunction const& chunk);
+ 
+   LuaDetail::LuaFunctionReturn contextEval(int handleIndex, String const& lua);
+ 
+diff --git a/source/extern/lua.h b/source/extern/lua.h
+index f9a4d94..393bda1 100644
+--- a/source/extern/lua.h
++++ b/source/extern/lua.h
+@@ -432,6 +432,11 @@ LUA_API void *(lua_upvalueid) (lua_State *L, int fidx, int n);
+ LUA_API void  (lua_upvaluejoin) (lua_State *L, int fidx1, int n1,
+                                                int fidx2, int n2);
+ 
++/* Starbound: pushes a new Lua closure sharing the prototype of the Lua
++** function at 'idx', with fresh (nil) upvalues. Lets a loaded chunk run in
++** many environments without a copy of its prototypes for each one. */
++LUA_API void  (lua_cloneclosure) (lua_State *L, int idx);
++
+ LUA_API void (lua_sethook) (lua_State *L, lua_Hook func, int mask, int count);
+ LUA_API lua_Hook (lua_gethook) (lua_State *L);
+ LUA_API int (lua_gethookmask) (lua_State *L);
+diff --git a/source/extern/lua/lapi.c b/source/extern/lua/lapi.c
+index 711895b..98682e7 100644
+--- a/source/extern/lua/lapi.c
++++ b/source/extern/lua/lapi.c
+@@ -1297,3 +1297,18 @@ LUA_API void lua_upvaluejoin (lua_State *L, int fidx1, int n1,
+ }
+ 
+ 
++LUA_API void lua_cloneclosure (lua_State *L, int idx) {
++  LClosure *f;
++  LClosure *ncl;
++  lua_lock(L);
++  api_check(L, ttisLclosure(index2addr(L, idx)), "Lua function expected");
++  f = clLvalue(index2addr(L, idx));
++  ncl = luaF_newLclosure(L, f->nupvalues);
++  setclLvalue(L, L->top, ncl);  /* anchor it before allocating upvalues */
++  api_incr_top(L);
++  ncl->p = f->p;
++  luaC_objbarrier(L, ncl, ncl->p);
++  luaF_initupvals(L, ncl);
++  luaC_checkGC(L);
++  lua_unlock(L);
++}
+diff --git a/source/game/StarCodexDatabase.cpp b/source/game/StarCodexDatabase.cpp
+index 7f05ffc..51747fe 100644
+--- a/source/game/StarCodexDatabase.cpp
++++ b/source/game/StarCodexDatabase.cpp
+@@ -8,34 +8,66 @@ namespace Star {
+ CodexDatabase::CodexDatabase() {
+   auto assets = Root::singleton().assets();
+   auto& files = assets->scanExtension("codex");
+-  auto codexConfig = assets->json("/codex.config");
+   assets->queueScanJsons(files);
+   for (auto& file : files) {
+     try {
+-      auto codexJson = assets->scanJson(file);
+-      codexJson = codexJson.set("icon",
+-          AssetPath::relativeTo(AssetPath::directory(file), codexJson.getString("icon", codexConfig.getString("defaultIcon"))));
++      String id = assets->scanJson(file).getString("id");
+ 
+-      auto codex = make_shared<Codex>(codexJson, file);
++      if (m_paths.contains(id))
++        throw CodexDatabaseException::format("Duplicate codex named '{}', config file '{}'", id, file);
+ 
+-      if (m_codexes.contains(codex->id()))
+-        throw CodexDatabaseException::format("Duplicate codex named '{}', config file '{}'", codex->id(), file);
+-
+-      m_codexes[codex->id()] = codex;
++      m_paths[id] = file;
+     } catch (std::exception const& e) {
+       throw CodexDatabaseException(strf("Error reading codex config {}", file), e);
+     }
+   }
+ }
+ 
++void CodexDatabase::cleanup() {
++  MutexLocker locker(m_cacheMutex);
++  m_codexCache.cleanup([](String const&, CodexConstPtr const& codex) {
++      return !codex.unique();
++    });
++}
++
+ StringMap<CodexConstPtr> CodexDatabase::codexes() const {
+-  return m_codexes;
++  auto assets = Root::singleton().assets();
++  StringMap<CodexConstPtr> codexes;
++  for (auto const& pair : m_paths) {
++    try {
++      codexes[pair.first] = readCodex(assets->scanJson(pair.second), pair.second);
++    } catch (std::exception const& e) {
++      Logger::error("Error reading codex config {}: {}", pair.second, outputException(e, false));
++    }
++  }
++  return codexes;
+ }
+ 
+ CodexConstPtr CodexDatabase::codex(String const& codexId) const {
+-  if (auto codex = m_codexes.maybe(codexId))
+-    return codex.take();
+-  return {};
++  auto path = m_paths.ptr(codexId);
++  if (!path)
++    return {};
++
++  MutexLocker locker(m_cacheMutex);
++  if (auto codex = m_codexCache.ptr(codexId))
++    return *codex;
++
++  CodexConstPtr codex;
++  try {
++    codex = readCodex(Root::singleton().assets()->json(*path), *path);
++  } catch (std::exception const& e) {
++    Logger::error("Error reading codex config {}: {}", *path, outputException(e, false));
++    return {};
++  }
++  m_codexCache.set(codexId, codex);
++  return codex;
++}
++
++CodexConstPtr CodexDatabase::readCodex(Json codexJson, String const& path) {
++  auto codexConfig = Root::singleton().assets()->json("/codex.config");
++  codexJson = codexJson.set("icon",
++      AssetPath::relativeTo(AssetPath::directory(path), codexJson.getString("icon", codexConfig.getString("defaultIcon"))));
++  return make_shared<Codex>(codexJson, path);
+ }
+ 
+ }
+diff --git a/source/game/StarCodexDatabase.hpp b/source/game/StarCodexDatabase.hpp
+index a597a94..993d39d 100644
+--- a/source/game/StarCodexDatabase.hpp
++++ b/source/game/StarCodexDatabase.hpp
+@@ -2,6 +2,8 @@
+ 
+ #include "StarJson.hpp"
+ #include "StarCodex.hpp"
++#include "StarThread.hpp"
++#include "StarTtlCache.hpp"
+ 
+ namespace Star {
+ 
+@@ -13,11 +15,22 @@ class CodexDatabase {
+ public:
+   CodexDatabase();
+ 
++  // Drops parsed codexes that nothing uses any more.
++  void cleanup();
++
++  // Parses every codex, meant for one-off scans (the item database at
++  // startup); the result is not cached.
+   StringMap<CodexConstPtr> codexes() const;
+   CodexConstPtr codex(String const& codexId) const;
+ 
+ private:
+-  StringMap<CodexConstPtr> m_codexes;
++  static CodexConstPtr readCodex(Json codexJson, String const& path);
++
++  // Codex id -> .codex asset path. Codex texts are parsed on request and
++  // cached while in use instead of all being kept in memory.
++  StringMap<String> m_paths;
++  mutable Mutex m_cacheMutex;
++  mutable HashTtlCache<String, CodexConstPtr> m_codexCache;
+ };
+ 
+ }
+diff --git a/source/game/StarRoot.cpp b/source/game/StarRoot.cpp
+index 6f43111..07c99f3 100644
+--- a/source/game/StarRoot.cpp
++++ b/source/game/StarRoot.cpp
+@@ -145,6 +145,13 @@ Root::Root(Settings settings) : RootBase() {
+             questTemplateDb->cleanup();
+           }
+         }
++        {
++          MutexLocker locker(m_codexDatabaseMutex);
++          if (CodexDatabasePtr codexDb = m_codexDatabase) {
++            locker.unlock();
++            codexDb->cleanup();
++          }
++        }
+         {
+           MutexLocker locker(m_assetsMutex);
+           if (AssetsPtr assets = m_assets) {
+diff --git a/source/game/StarStatusEffectDatabase.cpp b/source/game/StarStatusEffectDatabase.cpp
+index 699a530..f4fd155 100644
+--- a/source/game/StarStatusEffectDatabase.cpp
++++ b/source/game/StarStatusEffectDatabase.cpp
+@@ -10,22 +10,27 @@ StatusEffectDatabase::StatusEffectDatabase() {
+   auto& files = assets->scanExtension("statuseffect");
+   assets->queueScanJsons(files);
+   for (auto& file : files) {
+-    auto uniqueEffect = parseUniqueEffect(assets->scanJson(file), file);
++    String name;
++    try {
++      name = assets->scanJson(file).getString("name");
++    } catch (std::exception const& e) {
++      throw StatusEffectDatabaseException(strf("Error reading StatusEffect config '{}'", file), e);
++    }
+ 
+-    if (m_uniqueEffects.contains(uniqueEffect.name))
++    if (m_uniqueEffectPaths.contains(name))
+       throw StatusEffectDatabaseException::format(
+-          "Duplicate stat effect named '{}', config file '{}'", uniqueEffect.name, file);
+-    m_uniqueEffects[uniqueEffect.name] = uniqueEffect;
++          "Duplicate stat effect named '{}', config file '{}'", name, file);
++    m_uniqueEffectPaths[name] = file;
+   }
+ }
+ 
+ bool StatusEffectDatabase::isUniqueEffect(UniqueStatusEffect const& effect) const {
+-  return m_uniqueEffects.contains(effect);
++  return m_uniqueEffectPaths.contains(effect);
+ }
+ 
+ UniqueStatusEffectConfig StatusEffectDatabase::uniqueEffectConfig(UniqueStatusEffect const& effect) const {
+-  if (auto uniqueEffect = m_uniqueEffects.maybe(effect))
+-    return uniqueEffect.take();
++  if (auto path = m_uniqueEffectPaths.ptr(effect))
++    return parseUniqueEffect(Root::singleton().assets()->json(*path), *path);
+   throw StatusEffectDatabaseException::format("No such unique stat effect '{}'", effect);
+ }
+ 
+diff --git a/source/game/StarStatusEffectDatabase.hpp b/source/game/StarStatusEffectDatabase.hpp
+index b66b7cc..95402ad 100644
+--- a/source/game/StarStatusEffectDatabase.hpp
++++ b/source/game/StarStatusEffectDatabase.hpp
+@@ -39,7 +39,9 @@ public:
+ private:
+   UniqueStatusEffectConfig parseUniqueEffect(Json const& config, String const& path) const;
+ 
+-  HashMap<UniqueStatusEffect, UniqueStatusEffectConfig> m_uniqueEffects;
++  // Effect name -> .statuseffect asset path. Configs are parsed from the
++  // (TTL cached) asset JSON on request instead of all being kept in memory.
++  HashMap<UniqueStatusEffect, String> m_uniqueEffectPaths;
+ };
+ 
+ }
+diff --git a/source/game/scripting/StarLuaRoot.cpp b/source/game/scripting/StarLuaRoot.cpp
+index 592c24b..b4839e5 100644
+--- a/source/game/scripting/StarLuaRoot.cpp
++++ b/source/game/scripting/StarLuaRoot.cpp
+@@ -10,7 +10,7 @@ LuaRoot::LuaRoot() {
+   restart();
+ 
+   m_rootReloadListener = make_shared<CallbackListener>([cache = m_scriptCache]() {
+-      cache->clear();
++      cache->requestClear();
+     });
+   root.registerReloadListener(m_rootReloadListener);
+ 
+@@ -159,12 +159,14 @@ LuaEngine& LuaRoot::luaEngine() const {
+ void LuaRoot::ScriptCache::loadScript(LuaEngine& engine, String const& assetPath) {
+   auto assets = Root::singleton().assets();
+   RecursiveMutexLocker locker(mutex);
+-  scripts[assetPath] = engine.compile(*assets->bytes(assetPath), assetPath);
++  takeClearRequest();
++  auto source = assets->bytes(assetPath);
++  scripts.set(assetPath, Script{engine.loadChunk(source->ptr(), source->size(), assetPath.utf8Ptr()), source->size()});
+ }
+ 
+ bool LuaRoot::ScriptCache::scriptLoaded(String const& assetPath) const {
+   RecursiveMutexLocker locker(mutex);
+-  return scripts.contains(assetPath);
++  return !clearRequested && scripts.contains(assetPath);
+ }
+ 
+ void LuaRoot::ScriptCache::unloadScript(String const& assetPath) {
+@@ -174,21 +176,34 @@ void LuaRoot::ScriptCache::unloadScript(String const& assetPath) {
+ 
+ void LuaRoot::ScriptCache::clear() {
+   RecursiveMutexLocker locker(mutex);
++  clearRequested = false;
+   scripts.clear();
+ }
+ 
++void LuaRoot::ScriptCache::requestClear() {
++  clearRequested = true;
++}
++
++void LuaRoot::ScriptCache::takeClearRequest() {
++  if (clearRequested.exchange(false))
++    scripts.clear();
++}
++
+ void LuaRoot::ScriptCache::loadContextScript(LuaContext& context, String const& assetPath) {
+   RecursiveMutexLocker locker(mutex);
+-  if (!scriptLoaded(assetPath))
++  takeClearRequest();
++  if (!scripts.contains(assetPath))
+     loadScript(context.engine(), assetPath);
+-  context.load(scripts.get(assetPath));
++  // Copy the handle, running the script may re-enter (require) and change the map.
++  LuaFunction chunk = scripts.get(assetPath).chunk;
++  context.load(chunk);
+ }
+ 
+ size_t LuaRoot::ScriptCache::memoryUsage() const {
+   RecursiveMutexLocker locker(mutex);
+   size_t total = 0;
+   for (auto const& p : scripts)
+-    total += p.second.size();
++    total += p.second.sourceSize;
+   return total;
+ }
+ 
+diff --git a/source/game/scripting/StarLuaRoot.hpp b/source/game/scripting/StarLuaRoot.hpp
+index 49e91b0..122d795 100644
+--- a/source/game/scripting/StarLuaRoot.hpp
++++ b/source/game/scripting/StarLuaRoot.hpp
+@@ -50,13 +50,28 @@ private:
+     void loadScript(LuaEngine& engine, String const& assetPath);
+     bool scriptLoaded(String const& assetPath) const;
+     void unloadScript(String const& assetPath);
++    // Must be called from the thread that uses the engine, since it releases
++    // Lua handles.
+     void clear();
++    // Safe from any thread (asset reload listener), the cache is cleared the
++    // next time it is used.
++    void requestClear();
+     void loadContextScript(LuaContext& context, String const& assetPath);
+     size_t memoryUsage() const;
+ 
+   private:
++    struct Script {
++      // Parsed once per engine; each context runs its own closure over the
++      // shared prototypes (see LuaEngine::loadChunk).
++      LuaFunction chunk;
++      size_t sourceSize;
++    };
++
++    void takeClearRequest();
++
+     mutable RecursiveMutex mutex;
+-    StringMap<ByteArray> scripts;
++    atomic<bool> clearRequested = false;
++    StringMap<Script> scripts;
+   };
+ 
+   LuaEnginePtr m_luaEngine;
+diff --git a/source/test/lua_test.cpp b/source/test/lua_test.cpp
+index 68b95f1..21683f0 100644
+--- a/source/test/lua_test.cpp
++++ b/source/test/lua_test.cpp
+@@ -836,3 +836,94 @@ TEST(LuaTest, ProfilingTest) {
+   EXPECT_TRUE(names.contains("function2"));
+   EXPECT_TRUE(names.contains("function3"));
+ }
++
++TEST(LuaTest, SharedChunkIsolation) {
++  auto luaEngine = LuaEngine::create();
++  String source = R"SCRIPT(
++      local counter = 0
++      local cache = {}
++
++      function increment()
++        counter = counter + 1
++        return counter
++      end
++
++      function remember(k, v)
++        cache[k] = v
++      end
++
++      function recall(k)
++        return cache[k]
++      end
++
++      function create(param)
++        local self = {}
++        local foo = param
++        local getValue = function() return foo end
++        function self.get() return getValue() end
++        return self
++      end
++
++      loads = (loads or 0) + 1
++    )SCRIPT";
++  auto chunk = luaEngine->loadChunk(source.utf8Ptr(), source.utf8Size(), "shared");
++
++  auto context1 = luaEngine->createContext();
++  auto context2 = luaEngine->createContext();
++  context1.load(chunk);
++  context2.load(chunk);
++  context2.load(chunk);
++
++  // Top level locals are per closure, so per load.
++  EXPECT_EQ(context1.invokePath<int>("increment"), 1);
++  EXPECT_EQ(context1.invokePath<int>("increment"), 2);
++  EXPECT_EQ(context2.invokePath<int>("increment"), 1);
++
++  // Globals go to each context's own _ENV.
++  EXPECT_EQ(context1.getPath<int>("loads"), 1);
++  EXPECT_EQ(context2.getPath<int>("loads"), 2);
++  EXPECT_TRUE(luaEngine->createContext().getPath("increment").is<LuaNilType>());
++
++  context1.invokePath("remember", "a", 1);
++  EXPECT_EQ(context1.invokePath<int>("recall", "a"), 1);
++  EXPECT_TRUE(context2.invokePath<LuaValue>("recall", "a").is<LuaNilType>());
++
++  context1.setPath("o", context1.invokePath<LuaValue>("create", 1));
++  context2.setPath("o", context2.invokePath<LuaValue>("create", 2));
++  EXPECT_EQ(context1.eval<int>("o.get()"), 1);
++  EXPECT_EQ(context2.eval<int>("o.get()"), 2);
++
++  // Functions defined by the chunk are distinct closures per context.
++  context1.setPath("otherIncrement", context2.getPath("increment"));
++  EXPECT_TRUE(context1.eval<bool>("otherIncrement ~= increment"));
++}
++
++TEST(LuaTest, SharedChunkMemory) {
++  String source = "local t = {}\n";
++  for (int i = 0; i < 200; ++i)
++    source += strf("function f{}(a, b) local c = a + b * {} if c > 10 then return tostring(c) .. 'x{}' end return c end\n", i, i, i);
++
++  auto measure = [&](bool shared) {
++    auto engine = LuaEngine::create();
++    engine->setAutoGarbageCollection(false);
++    auto chunk = engine->loadChunk(source.utf8Ptr(), source.utf8Size(), "mem");
++    auto bytecode = engine->compile(source, "mem");
++    engine->collectGarbage();
++    size_t before = engine->memoryUsage();
++    List<LuaContext> contexts;
++    for (int i = 0; i < 50; ++i) {
++      contexts.append(engine->createContext());
++      if (shared)
++        contexts.last().load(chunk);
++      else
++        contexts.last().load(bytecode, "mem");
++    }
++    engine->collectGarbage();
++    return engine->memoryUsage() - before;
++  };
++
++  size_t sharedUsage = measure(true);
++  size_t copiedUsage = measure(false);
++  std::cout << strf("50 contexts: shared chunk {} bytes, bytecode per context {} bytes\n", sharedUsage, copiedUsage);
++  EXPECT_LT(sharedUsage * 3, copiedUsage);
++}
+-- 
+2.56.1
+

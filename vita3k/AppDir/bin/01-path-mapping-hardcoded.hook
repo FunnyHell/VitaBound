@@ -1,0 +1,64 @@
+#!/bin/sh
+
+# this script makes symnlinks to hardcoded random dirs that
+# were patched away by quick-sharun when hardcoded paths are
+# detected or when 'PATH_MAPPING_HARDCODED' is used
+
+_tmp_bin=""
+_tmp_lib=k0C
+_tmp_share=PAPqj
+
+_symlink_in_tmp() (
+        [ -n "$2" ] || return 0
+        _symlink_src=$APPDIR/$1
+        _symlink_dst=/tmp/$2
+        export LC_ALL=C
+        if rm -f "$_symlink_dst"; then
+                ln -sf "$_symlink_src" "$_symlink_dst" || :
+        fi
+
+        if [ -L "$_symlink_dst" ]; then
+                # a dangling symlink can be left by another container or mount namespace
+                if [ ! -e "$_symlink_dst" ]; then
+                        err_msg "WARNING! $_symlink_dst is a dangling symlink, cannot verify it"
+                        return 0
+                elif [ ! -d "$_symlink_dst" ]; then
+                        err_msg "ERROR! $_symlink_dst is a symlink to something that is not a directory!"
+                        err_msg "Refusing to use unknown location!"
+                        exit 1
+                fi
+                # the same location can have different spellings
+                _dir_a=$(cd -P -- "$_symlink_dst" 2>/dev/null && echo "$PWD") || :
+                _dir_b=$(cd -P -- "$_symlink_src" 2>/dev/null && echo "$PWD") || :
+                if [ -z "$_dir_a" ]; then
+                        err_msg "WARNING! Cannot enter the symlink $_symlink_dst, cannot verify it"
+                elif [ "$_dir_a" != "$_dir_b" ]; then
+                        # the symlink was read and points somewhere else, sus
+                        err_msg "ERROR! $_symlink_dst points to $_dir_a and not to $_symlink_src"
+                        err_msg "Refusing to use unknown location!"
+                        exit 1
+                fi
+                return 0
+        elif [ -e "$_symlink_dst" ]; then
+                err_msg "ERROR! $_symlink_dst exists and is not a symlink!"
+                err_msg "Refusing to use unknown location!"
+                exit 1
+        fi
+        err_msg "WARNING! Failed to make important symlink at $_symlink_dst"
+)
+
+if [ ! -d /tmp ]; then
+        err_msg "!!! WARNING WARNING WARNING WARNING WARNING WARNING !!!"
+        err_msg "!!!                                                 !!!"
+        err_msg "!!!    /tmp directory is missing in this system!    !!!"
+        err_msg "!!!    this application needs to create symlinks    !!!"
+        err_msg "!!!       in /tmp in order to work correctly.       !!!"
+        err_msg "!!!                                                 !!!"
+        err_msg "!!!      THIS APPLICATION MAY NOT WORK AT ALL!      !!!"
+        err_msg "!!!                                                 !!!"
+        err_msg "!!! WARNING WARNING WARNING WARNING WARNING WARNING !!!"
+fi
+
+_symlink_in_tmp bin   "$_tmp_bin"
+_symlink_in_tmp lib   "$_tmp_lib"
+_symlink_in_tmp share "$_tmp_share"

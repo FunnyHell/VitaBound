@@ -1,0 +1,9 @@
+/home/red/Desktop/vitaBound/vita-deps/install/lib/cmake/zstd/zstdTargets.cmake
+/home/red/Desktop/vitaBound/vita-deps/install/lib/cmake/zstd/zstdTargets-release.cmake
+/home/red/Desktop/vitaBound/vita-deps/install/lib/cmake/zstd/zstdConfig.cmake
+/home/red/Desktop/vitaBound/vita-deps/install/lib/cmake/zstd/zstdConfigVersion.cmake
+/home/red/Desktop/vitaBound/vita-deps/install/lib/pkgconfig/libzstd.pc
+/home/red/Desktop/vitaBound/vita-deps/install/include/zdict.h
+/home/red/Desktop/vitaBound/vita-deps/install/include/zstd.h
+/home/red/Desktop/vitaBound/vita-deps/install/include/zstd_errors.h
+/home/red/Desktop/vitaBound/vita-deps/install/lib/libzstd.a

@@ -1,0 +1,44 @@
+# Cache and package files
+vitasdk/var/cache/pacman/pkg/
+vita-deps/src/*/.git/
+vita-deps/src/*/build-*/
+
+# Build artifacts and compiled objects
+vita-deps/src/re2-build/
+vita-deps/src/re2-2021-11-01/build-*
+vita-deps/src/zstd-1.5.6/build*/
+vita-deps/src/zstd-1.5.6/contrib/*/Makefile
+vita-deps/src/zstd-1.5.6/contrib/*/vcxproj
+vita-deps/src/zstd-1.5.6/contrib/*/sln
+vita-deps/src/zstd-1.5.6/doc/*
+vita-deps/src/zstd-1.5.6/examples/*
+vita-deps/src/zstd-1.5.6/*.buildconfig
+
+# Installed VitaSDK files (libraries, headers, cmake)
+vita-deps/install/
+vita-deps/install/**/*
+vitasdk/share/vita-headers/db/
+
+# Pacman local database
+vitasdk/var/lib/pacman/local/
+vitasdk/var/lib/vdpm/
+vitasdk/var/lib/pacman/sync/
+
+# Generated/prebuilt
+vitasdk/version_info.txt
+vitasdk/var/log/pacman.log
+
+# OpenStarbound embedded repo
+OpenStarbound/.git/
+
+# AppImage and binary distributions
+*.AppImage
+
+# Environment files
+**.env
+
+# Downloaded files
+downloads/
+
+# Vita3K specific
+vita3k/Vita3K.zip
