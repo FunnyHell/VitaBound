@@ -22,6 +22,23 @@
 #include <thread>
 #include <vector>
 
+// Memory layout knobs read by the vitasdk runtime before main() runs.
+//
+// Without _newlib_heap_size_user newlib reserves a fixed 128 MB heap, which is
+// far too small for Starbound (code, the asset index, JSON and Lua alone go
+// past it). 256 MB only fits with the extended memory budget, which
+// scripts/vita/package_vpk.sh enables with ATTRIBUTE2=12 in param.sfo.
+//
+// Without _pthread_stack_default_user every std::thread / Star::Thread gets a
+// 32 KB stack (Star::Thread calls pthread_create with NULL attributes), which
+// overflows as soon as the asset loader threads parse JSON or a world server
+// thread runs Lua.
+extern "C" {
+unsigned int _newlib_heap_size_user = 256 * 1024 * 1024;
+unsigned int _pthread_stack_default_user = 1 * 1024 * 1024;
+unsigned int sceUserMainThreadStackSize = 2 * 1024 * 1024;
+}
+
 namespace Star {
 
 // The Vita display is fixed at 960x544.
@@ -34,6 +51,11 @@ static const int VitaTouchHeight = 1024;
 // Audio output buffer size in samples per channel (~23ms at 44.1kHz).
 // Must be a multiple of 64 and between SCE_AUDIO_MIN_LEN and SCE_AUDIO_MAX_LEN.
 static const int VitaAudioSamples = 1024;
+
+// vitaGL takes all free user RAM except this much for its own pools. The rest
+// has to cover thread stacks (1 MB each, see above) for threads that start
+// after vglInit, such as the universe server, world server and audio threads.
+static const int VitaRamThreshold = 32 * 1024 * 1024;
 
 class VitaPlatform {
 public:
@@ -73,7 +95,7 @@ public:
       Logger::info("Application: No platform services available");
 
     Logger::info("Application: Initializing vitaGL");
-    if (!vglInitExtended(0, VitaScreenSize[0], VitaScreenSize[1], 0x800000, SCE_GXM_MULTISAMPLE_NONE))
+    if (!vglInitExtended(0, VitaScreenSize[0], VitaScreenSize[1], VitaRamThreshold, SCE_GXM_MULTISAMPLE_NONE))
       throw ApplicationException("Application: Could not initialize vitaGL");
 
     m_eglDisplay = eglGetDisplay(EGL_DEFAULT_DISPLAY);
