@@ -2,6 +2,7 @@
 #include "StarJsonExtra.hpp"
 #include "StarCasting.hpp"
 #include "StarLogging.hpp"
+#include "StarTime.hpp"
 
 namespace Star {
 
@@ -695,7 +696,9 @@ void OpenGlRenderer::loadConfig(Json const& config) {
     }
   }
 
+  Logger::info("Resizing framebuffers to {}x{}", m_screenSize[0], m_screenSize[1]);
   setScreenSize(m_screenSize);
+  logGlErrorSummary("OpenGL errors while loading renderer config");
   m_config = config;
 }
 
@@ -718,6 +721,9 @@ void OpenGlRenderer::loadEffectConfig(String const& name, Json const& effectConf
 #else
   StringMap<String> const& effectiveShaders = shaders;
 #endif
+
+  Logger::info("Compiling OpenGL effect '{}'", name);
+  double effectStartTime = Time::monotonicTime();
 
   GLint status = 0;
   char logBuffer[1024];
@@ -773,6 +779,7 @@ void OpenGlRenderer::loadEffectConfig(String const& name, Json const& effectConf
     throw RendererException(strf("Failed to link program: {}\n", logBuffer));
   }
 
+  Logger::info("Compiled OpenGL effect '{}' in {:.2f}s", name, Time::monotonicTime() - effectStartTime);
   glUseProgram(m_program = program);
 
   auto& effect = m_effects.emplace(name, Effect()).first->second;
