@@ -40,15 +40,17 @@ if [ -z "$ELF" ]; then
   exit 1
 fi
 
-# Content ids are "<32 chars>-<8 hex>-<8 hex>".
-CID_PREFIX="$TITLE_ID"
-while [ "${#CID_PREFIX}" -lt 32 ]; do CID_PREFIX="${CID_PREFIX}0"; done
-CID_PREFIX="${CID_PREFIX:0:32}"
-CONTENT_ID="${CID_PREFIX}-00000001-00000001"
+# No CONTENT_ID in param.sfo on purpose. VitaShell copies that field into
+# head.bin as is, and without it writes a valid
+# "EP9000-<TITLE_ID>_00-0000000000000000" by itself. A malformed content id
+# makes the promoter derive a wrong title id, leaves a broken entry in the app
+# database and the install fails with 0x80101104.
+APP_VER="${APP_VER:-01.00}"
 
 if [ ! -f "$ROOT/assets/packed.pak" ]; then
-  echo "WARNING: assets/packed.pak is missing - only OpenStarbound's own assets" >&2
-  echo "         will be packaged, the game will not find the base game data." >&2
+  echo "NOTE: assets/packed.pak is not packaged. Copy packed.pak from the game" >&2
+  echo "      to ux0:/data/OpenStarbound/assets/ (on the Vita, or the same path" >&2
+  echo "      under Vita3K's ux0), the game does not start without it." >&2
 fi
 
 rm -rf "$OUT_DIR"
@@ -66,7 +68,9 @@ echo "==> param.sfo"
 vita-mksfoex \
   -s TITLE_ID="$TITLE_ID" \
   -s TITLE="$TITLE" \
-  -s CONTENT_ID="$CONTENT_ID" \
+  -s APP_VER="$APP_VER" \
+  -s VERSION="$APP_VER" \
+  -d ATTRIBUTE2=12 \
   -d PARENTAL_LEVEL=1 \
   -d STANDBY_ENABLED=1 \
   -d AUTO_SUSPEND=1 \
