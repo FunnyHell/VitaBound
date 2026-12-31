@@ -3,6 +3,9 @@
 
 #include <png.h>
 
+#include <cstring>
+#include <vector>
+
 namespace Star {
 
 void logPngError(png_structp png_ptr, png_const_charp c) {
@@ -105,16 +108,58 @@ Image Image::readPng(IODevicePtr device) {
     throw ImageException(strf("Unsupported PNG pixel format in file {}", device->deviceName()));
   }
 
-  Image image(img_width, img_height, channels == 3 ? PixelFormat::RGB24 : PixelFormat::RGBA32);
+  unsigned out_width = img_width;
+  unsigned out_height = img_height;
 
-  std::unique_ptr<png_bytep[]> row_ptrs(new png_bytep[img_height]);
-  size_t stride = img_width * channels;
-  for (size_t i = 0; i < img_height; ++i)
-    row_ptrs[i] = (png_bytep)image.data() + (img_height - i - 1) * stride;
+#ifdef STAR_SYSTEM_VITA
+  // Aggressive memory saving on Vita: downscale large decoded images.
+  unsigned const maxDim = 512;
+  if (out_width > maxDim || out_height > maxDim) {
+    float scaleW = (float)maxDim / (float)out_width;
+    float scaleH = (float)maxDim / (float)out_height;
+    float scale = scaleW < scaleH ? scaleW : scaleH;
+    out_width = (unsigned)(out_width * scale);
+    out_height = (unsigned)(out_height * scale);
+    if (out_width < 1) out_width = 1;
+    if (out_height < 1) out_height = 1;
+  }
+#endif
 
-  png_read_image(png_ptr, row_ptrs.get());
+  PixelFormat pf = channels == 3 ? PixelFormat::RGB24 : PixelFormat::RGBA32;
+  size_t srcStride = (size_t)img_width * channels;
+
+  if (out_width == img_width && out_height == img_height) {
+    Image image(img_width, img_height, pf);
+
+    std::unique_ptr<png_bytep[]> row_ptrs(new png_bytep[img_height]);
+    for (size_t i = 0; i < img_height; ++i)
+      row_ptrs[i] = (png_bytep)image.data() + (img_height - i - 1) * srcStride;
+
+    png_read_image(png_ptr, row_ptrs.get());
+    png_destroy_read_struct(&png_ptr, &info_ptr, &end_info);
+    return image;
+  }
+
+  Image image(out_width, out_height, pf);
+  std::vector<png_byte> rowBuf(srcStride);
+
+  for (unsigned srcY = 0; srcY < img_height; ++srcY) {
+    png_read_row(png_ptr, rowBuf.data(), nullptr);
+    unsigned dstY = (unsigned)((size_t)srcY * out_height / img_height);
+    if (dstY >= out_height)
+      dstY = out_height - 1;
+    // keep bottom-up storage like the original path
+    unsigned flippedDstY = out_height - 1 - dstY;
+    uint8_t* dstRow = (uint8_t*)image.data() + (size_t)flippedDstY * out_width * channels;
+    for (unsigned dstX = 0; dstX < out_width; ++dstX) {
+      unsigned srcX = (unsigned)((size_t)dstX * img_width / out_width);
+      if (srcX >= img_width)
+        srcX = img_width - 1;
+      memcpy(dstRow + (size_t)dstX * channels, rowBuf.data() + (size_t)srcX * channels, channels);
+    }
+  }
+
   png_destroy_read_struct(&png_ptr, &info_ptr, &end_info);
-
   return image;
 }
 
