@@ -3,6 +3,7 @@
 
 #include <png.h>
 
+#include <cmath>
 #include <cstring>
 #include <vector>
 
@@ -112,12 +113,11 @@ Image Image::readPng(IODevicePtr device) {
   unsigned out_height = img_height;
 
 #ifdef STAR_SYSTEM_VITA
-  // Aggressive memory saving on Vita: downscale large decoded images.
-  unsigned const maxDim = 512;
-  if (out_width > maxDim || out_height > maxDim) {
-    float scaleW = (float)maxDim / (float)out_width;
-    float scaleH = (float)maxDim / (float)out_height;
-    float scale = scaleW < scaleH ? scaleW : scaleH;
+  // Memory saving on Vita: downscale only very large decoded images.
+  size_t const maxBytes = 2 * 1024 * 1024;
+  size_t decodedBytes = (size_t)out_width * (size_t)out_height * (size_t)channels;
+  if (decodedBytes > maxBytes) {
+    float scale = std::sqrt((float)maxBytes / (float)decodedBytes);
     out_width = (unsigned)(out_width * scale);
     out_height = (unsigned)(out_height * scale);
     if (out_width < 1) out_width = 1;
