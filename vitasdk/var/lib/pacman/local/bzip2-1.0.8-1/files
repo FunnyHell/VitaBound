@@ -1,0 +1,9 @@
+%FILES%
+arm-vita-eabi/
+arm-vita-eabi/include/
+arm-vita-eabi/include/bzlib.h
+arm-vita-eabi/lib/
+arm-vita-eabi/lib/libbz2.a
+arm-vita-eabi/lib/pkgconfig/
+arm-vita-eabi/lib/pkgconfig/bzip2.pc
+

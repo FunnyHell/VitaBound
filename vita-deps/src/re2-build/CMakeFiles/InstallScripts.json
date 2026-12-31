@@ -1,0 +1,7 @@
+{
+	"InstallScripts" : 
+	[
+		"/home/red/Desktop/vitaBound/vita-deps/src/re2-build/cmake_install.cmake"
+	],
+	"Parallel" : false
+}

@@ -1,0 +1,34 @@
+[2026-12-31T00:15:55+0300] [PACMAN] Running '/tmp/.vitasdk-bootstrap.kLNLrphS/root/libexec/vdpm/pacman --config /tmp/.vitasdk-bootstrap.kLNLrphS/root/etc/pacman.conf --root /tmp/.vitasdk-bootstrap.kLNLrphS/root --dbpath /tmp/.vitasdk-bootstrap.kLNLrphS/root/var/lib/pacman --cachedir /tmp/.vitasdk-bootstrap.kLNLrphS/root/var/cache/pacman/pkg --logfile /tmp/.vitasdk-bootstrap.kLNLrphS/root/var/log/pacman.log --noscriptlet --sync --sysupgrade --sysupgrade'
+[2026-12-31T00:15:55+0300] [PACMAN] starting full system upgrade
+[2026-12-31T00:15:55+0300] [PACMAN] Running '/tmp/.vitasdk-bootstrap.kLNLrphS/root/libexec/vdpm/pacman --config /tmp/.vitasdk-bootstrap.kLNLrphS/root/etc/pacman.conf --root /tmp/.vitasdk-bootstrap.kLNLrphS/root --dbpath /tmp/.vitasdk-bootstrap.kLNLrphS/root/var/lib/pacman --cachedir /tmp/.vitasdk-bootstrap.kLNLrphS/root/var/cache/pacman/pkg --logfile /tmp/.vitasdk-bootstrap.kLNLrphS/root/var/log/pacman.log --noconfirm --noscriptlet --sync --overwrite */bin/vdpm* --overwrite */libexec/vdpm/pacman* --overwrite */bin/include/* --overwrite */share/vdpm/* --overwrite */etc/pacman.conf vitasdk-core'
+[2026-12-31T00:15:56+0300] [ALPM] transaction started
+[2026-12-31T00:15:57+0300] [ALPM] installed vdpm (0.1.3-1)
+[2026-12-31T00:15:58+0300] [ALPM] warning: directory permissions differ on /tmp/.vitasdk-bootstrap.kLNLrphS/root/etc/, filesystem: 775  package: 755
+[2026-12-31T00:15:59+0300] [ALPM] installed vitasdk-core (2026.08.1-1)
+[2026-12-31T00:15:59+0300] [ALPM] transaction completed
+[2026-12-31T00:17:58+0300] [PACMAN] Running '/home/red/Desktop/vitaBound/vitasdk/libexec/vdpm/pacman --config /home/red/Desktop/vitaBound/vitasdk/etc/pacman.conf --root /home/red/Desktop/vitaBound/vitasdk --dbpath /home/red/Desktop/vitaBound/vitasdk/var/lib/pacman --cachedir /home/red/Desktop/vitaBound/vitasdk/var/cache/pacman/pkg --logfile /home/red/Desktop/vitaBound/vitasdk/var/log/pacman.log --noscriptlet --sync --needed zlib libpng freetype libogg libvorbis'
+[2026-12-31T00:18:11+0300] [PACMAN] Running '/home/red/Desktop/vitaBound/vitasdk/libexec/vdpm/pacman --config /home/red/Desktop/vitaBound/vitasdk/etc/pacman.conf --root /home/red/Desktop/vitaBound/vitasdk --dbpath /home/red/Desktop/vitaBound/vitasdk/var/lib/pacman --cachedir /home/red/Desktop/vitaBound/vitasdk/var/cache/pacman/pkg --logfile /home/red/Desktop/vitaBound/vitasdk/var/log/pacman.log --noscriptlet --sync --needed zlib libpng freetype libogg libvorbis'
+[2026-12-31T00:18:13+0300] [ALPM] transaction started
+[2026-12-31T00:18:13+0300] [ALPM] installed zlib (1.4-1)
+[2026-12-31T00:18:13+0300] [ALPM] installed libpng (1.6.59-1)
+[2026-12-31T00:18:13+0300] [ALPM] installed bzip2 (1.0.8-1)
+[2026-12-31T00:18:13+0300] [ALPM] installed freetype (2.15.0-1)
+[2026-12-31T00:18:13+0300] [ALPM] installed libogg (1.3.6-2)
+[2026-12-31T00:18:13+0300] [ALPM] installed libvorbis (1.3.7-3)
+[2026-12-31T00:18:13+0300] [ALPM] transaction completed
+[2026-12-31T00:26:44+0300] [PACMAN] Running '/home/red/Desktop/vitaBound/vitasdk/libexec/vdpm/pacman --config /home/red/Desktop/vitaBound/vitasdk/etc/pacman.conf --root /home/red/Desktop/vitaBound/vitasdk --dbpath /home/red/Desktop/vitaBound/vitasdk/var/lib/pacman --cachedir /home/red/Desktop/vitaBound/vitasdk/var/cache/pacman/pkg --logfile /home/red/Desktop/vitaBound/vitasdk/var/log/pacman.log --noscriptlet --sync --needed vitaShaRK libmathneon taihen taupool'
+[2026-12-31T00:27:18+0300] [PACMAN] Running '/home/red/Desktop/vitaBound/vitasdk/libexec/vdpm/pacman --config /home/red/Desktop/vitaBound/vitasdk/etc/pacman.conf --root /home/red/Desktop/vitaBound/vitasdk --dbpath /home/red/Desktop/vitaBound/vitasdk/var/lib/pacman --cachedir /home/red/Desktop/vitaBound/vitasdk/var/cache/pacman/pkg --logfile /home/red/Desktop/vitaBound/vitasdk/var/log/pacman.log --noscriptlet --sync --needed taipool'
+[2026-12-31T00:27:18+0300] [ALPM] transaction started
+[2026-12-31T00:27:18+0300] [ALPM] installed taipool (0.0.0.r20.g08b37fa-1)
+[2026-12-31T00:27:18+0300] [ALPM] transaction completed
+[2026-12-31T00:27:46+0300] [PACMAN] Running '/home/red/Desktop/vitaBound/vitasdk/libexec/vdpm/pacman --config /home/red/Desktop/vitaBound/vitasdk/etc/pacman.conf --root /home/red/Desktop/vitaBound/vitasdk --dbpath /home/red/Desktop/vitaBound/vitasdk/var/lib/pacman --cachedir /home/red/Desktop/vitaBound/vitasdk/var/cache/pacman/pkg --logfile /home/red/Desktop/vitaBound/vitasdk/var/log/pacman.log --noscriptlet --sync --needed vitaShaRK libmathneon taihen'
+[2026-12-31T00:27:47+0300] [ALPM] transaction started
+[2026-12-31T00:27:47+0300] [ALPM] installed taihen (0.11-1)
+[2026-12-31T00:27:47+0300] [ALPM] installed SceShaccCgExt (1.0.1-2)
+[2026-12-31T00:27:47+0300] [ALPM] installed vitaShaRK (1.7-1)
+[2026-12-31T00:27:47+0300] [ALPM] installed libmathneon (0.0.0.r11.g0faab81-1)
+[2026-12-31T00:27:47+0300] [ALPM] transaction completed
+[2026-12-31T01:42:32+0300] [PACMAN] Running '/home/red/Desktop/vitaBound/vitasdk/libexec/vdpm/pacman --config /home/red/Desktop/vitaBound/vitasdk/etc/pacman.conf --root /home/red/Desktop/vitaBound/vitasdk --dbpath /home/red/Desktop/vitaBound/vitasdk/var/lib/pacman --cachedir /home/red/Desktop/vitaBound/vitasdk/var/cache/pacman/pkg --logfile /home/red/Desktop/vitaBound/vitasdk/var/log/pacman.log --noscriptlet --sync --needed opus'
+[2026-12-31T01:42:33+0300] [ALPM] transaction started
+[2026-12-31T01:42:33+0300] [ALPM] installed opus (1.6.1-1)
+[2026-12-31T01:42:33+0300] [ALPM] transaction completed

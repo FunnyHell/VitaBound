@@ -1,0 +1,7 @@
+/home/red/Desktop/vitaBound/vita-deps/install/include/re2/filtered_re2.h
+/home/red/Desktop/vitaBound/vita-deps/install/include/re2/re2.h
+/home/red/Desktop/vitaBound/vita-deps/install/include/re2/set.h
+/home/red/Desktop/vitaBound/vita-deps/install/include/re2/stringpiece.h
+/home/red/Desktop/vitaBound/vita-deps/install/lib/libre2.a
+/home/red/Desktop/vitaBound/vita-deps/install/lib/cmake/re2/re2Config.cmake
+/home/red/Desktop/vitaBound/vita-deps/install/lib/cmake/re2/re2Config-release.cmake

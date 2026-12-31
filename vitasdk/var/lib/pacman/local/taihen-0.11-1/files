@@ -1,0 +1,10 @@
+%FILES%
+arm-vita-eabi/
+arm-vita-eabi/include/
+arm-vita-eabi/include/taihen.h
+arm-vita-eabi/lib/
+arm-vita-eabi/lib/libtaihenForKernel_stub.a
+arm-vita-eabi/lib/libtaihenModuleUtils_stub.a
+arm-vita-eabi/lib/libtaihen_stub.a
+arm-vita-eabi/lib/libtaihen_stub_weak.a
+

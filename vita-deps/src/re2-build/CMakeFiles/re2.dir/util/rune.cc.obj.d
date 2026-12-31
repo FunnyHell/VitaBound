@@ -1,0 +1,28 @@
+CMakeFiles/re2.dir/util/rune.cc.obj: \
+ /home/red/Desktop/vitaBound/vita-deps/src/re2-2021-11-01/util/rune.cc \
+ /home/red/Desktop/vitaBound/vitasdk/lib/gcc/arm-vita-eabi/15.2.0/include/stdarg.h \
+ /home/red/Desktop/vitaBound/vitasdk/arm-vita-eabi/include/string.h \
+ /home/red/Desktop/vitaBound/vitasdk/arm-vita-eabi/include/_ansi.h \
+ /home/red/Desktop/vitaBound/vitasdk/arm-vita-eabi/include/newlib.h \
+ /home/red/Desktop/vitaBound/vitasdk/arm-vita-eabi/include/_newlib_version.h \
+ /home/red/Desktop/vitaBound/vitasdk/arm-vita-eabi/include/sys/config.h \
+ /home/red/Desktop/vitaBound/vitasdk/arm-vita-eabi/include/machine/ieeefp.h \
+ /home/red/Desktop/vitaBound/vitasdk/arm-vita-eabi/include/sys/features.h \
+ /home/red/Desktop/vitaBound/vitasdk/arm-vita-eabi/include/bits/posix_opt.h \
+ /home/red/Desktop/vitaBound/vitasdk/lib/gcc/arm-vita-eabi/15.2.0/include/limits.h \
+ /home/red/Desktop/vitaBound/vitasdk/arm-vita-eabi/include/sys/reent.h \
+ /home/red/Desktop/vitaBound/vitasdk/arm-vita-eabi/include/_ansi.h \
+ /home/red/Desktop/vitaBound/vitasdk/lib/gcc/arm-vita-eabi/15.2.0/include/stddef.h \
+ /home/red/Desktop/vitaBound/vitasdk/arm-vita-eabi/include/sys/_types.h \
+ /home/red/Desktop/vitaBound/vitasdk/arm-vita-eabi/include/machine/_types.h \
+ /home/red/Desktop/vitaBound/vitasdk/arm-vita-eabi/include/machine/_default_types.h \
+ /home/red/Desktop/vitaBound/vitasdk/arm-vita-eabi/include/sys/lock.h \
+ /home/red/Desktop/vitaBound/vitasdk/arm-vita-eabi/include/sys/cdefs.h \
+ /home/red/Desktop/vitaBound/vitasdk/arm-vita-eabi/include/sys/_locale.h \
+ /home/red/Desktop/vitaBound/vitasdk/arm-vita-eabi/include/strings.h \
+ /home/red/Desktop/vitaBound/vitasdk/arm-vita-eabi/include/sys/string.h \
+ /home/red/Desktop/vitaBound/vita-deps/src/re2-2021-11-01/util/utf.h \
+ /home/red/Desktop/vitaBound/vitasdk/lib/gcc/arm-vita-eabi/15.2.0/include/stdint.h \
+ /home/red/Desktop/vitaBound/vitasdk/arm-vita-eabi/include/stdint.h \
+ /home/red/Desktop/vitaBound/vitasdk/arm-vita-eabi/include/sys/_intsup.h \
+ /home/red/Desktop/vitaBound/vitasdk/arm-vita-eabi/include/sys/_stdint.h

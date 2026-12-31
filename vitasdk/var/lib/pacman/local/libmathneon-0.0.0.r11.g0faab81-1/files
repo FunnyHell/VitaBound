@@ -1,0 +1,7 @@
+%FILES%
+arm-vita-eabi/
+arm-vita-eabi/include/
+arm-vita-eabi/include/math_neon.h
+arm-vita-eabi/lib/
+arm-vita-eabi/lib/libmathneon.a
+

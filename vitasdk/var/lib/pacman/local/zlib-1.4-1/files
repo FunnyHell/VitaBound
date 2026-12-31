@@ -1,0 +1,14 @@
+%FILES%
+arm-vita-eabi/
+arm-vita-eabi/include/
+arm-vita-eabi/include/zconf.h
+arm-vita-eabi/include/zlib.h
+arm-vita-eabi/lib/
+arm-vita-eabi/lib/libz.a
+arm-vita-eabi/lib/pkgconfig/
+arm-vita-eabi/lib/pkgconfig/zlib.pc
+arm-vita-eabi/share/
+arm-vita-eabi/share/man/
+arm-vita-eabi/share/man/man3/
+arm-vita-eabi/share/man/man3/zlib.3
+
